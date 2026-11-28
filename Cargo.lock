@@ -2687,7 +2687,7 @@ dependencies = [
  "ruma-common",
  "ruma-events",
  "ruma-federation-api",
- "ruma-html",
+ "ruma-html 0.9.0",
  "web-time",
 ]
 
@@ -2793,6 +2793,18 @@ name = "ruma-html"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e27e35e6c36fa1abc4def766e474a0f2f709e87f1602d57ec34d41b09253da4"
+dependencies = [
+ "as_variant",
+ "html5ever",
+ "tracing",
+ "wildmatch",
+]
+
+[[package]]
+name = "ruma-html"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f430da060178156ce1ef19cb77d7144a3d120455607696343fa24449a2f3d7b"
 dependencies = [
  "as_variant",
  "html5ever",
@@ -3737,7 +3749,7 @@ dependencies = [
  "futures-util",
  "mxbot-common",
  "reqwest",
- "ruma-html",
+ "ruma-html 0.10.0",
  "rusqlite",
  "serde",
  "serde_json",
