@@ -1,5 +1,6 @@
 use super::*;
 use futures_util::future::{BoxFuture, FutureExt};
+use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn test_policy() -> TranslationRetryPolicy {
@@ -580,23 +581,21 @@ fn blockquote_strip_removes_leading_reply_fallback() {
 #[test]
 fn make_translation_content_text_when_not_silent() {
     let content = make_translation_content("hello".into(), "<p>hello</p>".into(), false);
-    assert!(matches!(content.msgtype, MessageType::Text(_)));
+    assert_eq!(content.to_json(None)["msgtype"], "m.text");
 }
 
 #[test]
 fn make_translation_content_notice_when_silent() {
     let content = make_translation_content("hello".into(), "<p>hello</p>".into(), true);
-    assert!(matches!(content.msgtype, MessageType::Notice(_)));
+    assert_eq!(content.to_json(None)["msgtype"], "m.notice");
 }
 
 #[test]
 fn make_translation_content_preserves_body() {
     let content = make_translation_content("plain text".into(), "<b>bold</b>".into(), true);
-    let body = match &content.msgtype {
-        MessageType::Notice(n) => n.body.clone(),
-        _ => panic!("expected Notice"),
-    };
-    assert_eq!(body, "plain text");
+    let json = content.to_json(None);
+    assert_eq!(json["msgtype"], "m.notice");
+    assert_eq!(json["body"], "plain text");
 }
 
 // ── media_caption_kind tests ─────────────────────────────────────────────
@@ -881,7 +880,7 @@ fn relation_reply_when_reply_true_thread_false_not_in_thread() {
     let id = eid("$ev3:example.org");
     assert!(matches!(
         make_relation(&id, &id, true, false, false),
-        Some(Relation::Reply(_))
+        Some(AnswerTo::Reply(_))
     ));
 }
 
@@ -890,7 +889,7 @@ fn relation_thread_when_reply_true_thread_true() {
     let id = eid("$ev4:example.org");
     assert!(matches!(
         make_relation(&id, &id, true, true, false),
-        Some(Relation::Thread(_))
+        Some(AnswerTo::Thread { .. })
     ));
 }
 
@@ -901,32 +900,36 @@ fn relation_thread_when_in_thread_even_if_thread_replies_false() {
     // the translation must always be a thread reply into that same thread.
     let event_id = eid("$reply_in_thread:example.org");
     let root_id = eid("$root:example.org");
-    let Some(Relation::Thread(t)) = make_relation(&event_id, &root_id, true, false, true) else {
+    let Some(AnswerTo::Thread { root, event }) =
+        make_relation(&event_id, &root_id, true, false, true)
+    else {
         panic!("expected Thread when in_thread=true regardless of thread_replies");
     };
-    assert_eq!(t.event_id, root_id);
-    assert_eq!(t.in_reply_to.as_ref().map(|r| &r.event_id), Some(&event_id));
+    assert_eq!(root, root_id);
+    assert_eq!(event, event_id);
 }
 
 #[test]
 fn relation_reply_points_to_event_id() {
     let id = eid("$ev5:example.org");
-    let Some(Relation::Reply(r)) = make_relation(&id, &id, true, false, false) else {
+    let Some(AnswerTo::Reply(r)) = make_relation(&id, &id, true, false, false) else {
         panic!("expected Reply");
     };
-    assert_eq!(r.in_reply_to.event_id, id);
+    assert_eq!(r, id);
 }
 
 #[test]
 fn relation_thread_uses_thread_root() {
     let event_id = eid("$reply:example.org");
     let root_id = eid("$root:example.org");
-    let Some(Relation::Thread(t)) = make_relation(&event_id, &root_id, true, true, false) else {
+    let Some(AnswerTo::Thread { root, event }) =
+        make_relation(&event_id, &root_id, true, true, false)
+    else {
         panic!("expected Thread");
     };
-    assert_eq!(t.event_id, root_id, "thread root must be root_id");
+    assert_eq!(root, root_id, "thread root must be root_id");
     // in_reply_to inside the thread must point to the translated event itself
-    assert_eq!(t.in_reply_to.as_ref().map(|r| &r.event_id), Some(&event_id));
+    assert_eq!(event, event_id);
 }
 
 #[test]
@@ -1185,15 +1188,15 @@ max_concurrent = 4
 fn content_with_relation(reply_to_original: bool, thread_replies: bool) -> serde_json::Value {
     let event_id = eid("$original:example.org");
     let thread_root = eid("$root:example.org");
-    let mut content = make_translation_content("🇬🇧 Hello".into(), "🇬🇧 Hello".into(), false);
-    content.relates_to = make_relation(
+    let content = make_translation_content("🇬🇧 Hello".into(), "🇬🇧 Hello".into(), false);
+    let answer = make_relation(
         &event_id,
         &thread_root,
         reply_to_original,
         thread_replies,
         false,
     );
-    serde_json::to_value(&content).unwrap()
+    with_answer(content, answer).to_json(None)
 }
 
 #[test]
@@ -1287,10 +1290,12 @@ fn image_caption_standalone_event_reply_relation() {
     // resolve_thread_root for a non-threaded event returns event_id itself
     let thread_root = caption_event_id.clone();
 
-    let mut content = make_translation_content("🇩🇪 Hallo".into(), "🇩🇪 Hallo".into(), false);
-    content.relates_to = make_relation(&caption_event_id, &thread_root, true, false, false);
-
-    let json = serde_json::to_value(&content).unwrap();
+    let content = make_translation_content("🇩🇪 Hallo".into(), "🇩🇪 Hallo".into(), false);
+    let json = with_answer(
+        content,
+        make_relation(&caption_event_id, &thread_root, true, false, false),
+    )
+    .to_json(None);
     assert!(
         json["m.relates_to"].get("rel_type").is_none(),
         "caption reply must not have rel_type"
@@ -1312,11 +1317,13 @@ fn image_caption_threaded_event_thread_relation() {
     // resolve_thread_root would return thread_root_id in this case
     let thread_root = thread_root_id.clone();
 
-    let mut content = make_translation_content("🇩🇪 Hallo".into(), "🇩🇪 Hallo".into(), false);
+    let content = make_translation_content("🇩🇪 Hallo".into(), "🇩🇪 Hallo".into(), false);
     // in_thread=true mirrors what handle_message_core passes for a threaded caption
-    content.relates_to = make_relation(&caption_event_id, &thread_root, true, false, true);
-
-    let json = serde_json::to_value(&content).unwrap();
+    let json = with_answer(
+        content,
+        make_relation(&caption_event_id, &thread_root, true, false, true),
+    )
+    .to_json(None);
     assert_eq!(json["m.relates_to"]["rel_type"], "m.thread");
     assert_eq!(json["m.relates_to"]["event_id"], "$thread_root:example.org");
     assert_eq!(
@@ -1330,10 +1337,12 @@ fn image_caption_standalone_produces_no_relation_when_reply_to_original_false() 
     let caption_event_id = eid("$caption2:example.org");
     let thread_root = caption_event_id.clone();
 
-    let mut content = make_translation_content("🇩🇪 Hallo".into(), "🇩🇪 Hallo".into(), false);
-    content.relates_to = make_relation(&caption_event_id, &thread_root, false, false, false);
-
-    let json = serde_json::to_value(&content).unwrap();
+    let content = make_translation_content("🇩🇪 Hallo".into(), "🇩🇪 Hallo".into(), false);
+    let json = with_answer(
+        content,
+        make_relation(&caption_event_id, &thread_root, false, false, false),
+    )
+    .to_json(None);
     assert!(
         json.get("m.relates_to").is_none(),
         "caption with reply_to_original=false must produce no relation"
@@ -1873,7 +1882,7 @@ async fn an_edit_and_a_caption_keep_their_formatting() {
         .await,
     );
     let content = make_translation_edit(&result.lines, false, eid("$bot:example.org"));
-    let json = serde_json::to_value(&content).unwrap();
+    let json = content.to_json(None);
     assert_eq!(json["m.relates_to"]["rel_type"], "m.replace");
     assert_eq!(json["m.relates_to"]["event_id"], "$bot:example.org");
     let new_content = &json["m.new_content"];
@@ -1898,7 +1907,7 @@ async fn an_edit_and_a_caption_keep_their_formatting() {
         .await,
     );
     let (plain, html) = build_translation_bodies(&result.lines);
-    let json = serde_json::to_value(make_translation_content(plain, html, false)).unwrap();
+    let json = make_translation_content(plain, html, false).to_json(None);
     assert!(json["formatted_body"]
         .as_str()
         .unwrap()
@@ -2187,15 +2196,11 @@ fn length_checks_count_a_placeholder_not_the_long_url() {
 
 #[test]
 fn a_translation_and_an_edit_carry_empty_mentions() {
-    let json = serde_json::to_value(make_translation_content(
-        "🇬🇧 Hello @room".into(),
-        "🇬🇧 Hello @room".into(),
-        false,
-    ))
-    .unwrap();
+    let json = make_translation_content("🇬🇧 Hello @room".into(), "🇬🇧 Hello @room".into(), false)
+        .to_json(None);
     assert_eq!(json["m.mentions"], serde_json::json!({}));
     let edit = make_translation_edit(&[test_line("en")], true, eid("$bot:example.org"));
-    let json = serde_json::to_value(edit).unwrap();
+    let json = edit.to_json(None);
     assert_eq!(json["m.mentions"], serde_json::json!({}));
     assert_eq!(json["m.new_content"]["m.mentions"], serde_json::json!({}));
     assert_eq!(json["m.new_content"]["msgtype"], "m.notice");
@@ -2539,4 +2544,75 @@ async fn live_backend_round_trip() {
         "Placeholders intact: {back_first}/{sent_count} on the first request, \
          {back_after_retry}/{sent_count} after the plain-text retry."
     );
+}
+
+// ── What a translation, its edit and a command's answer send ──────────────
+
+fn translation_json(silent: bool, reply: bool, thread: bool) -> serde_json::Value {
+    let event_id = eid("$original:example.org");
+    let root = eid("$root:example.org");
+    let content = make_translation_content("🇬🇧 Hi".into(), "🇬🇧 <b>Hi</b>".into(), silent);
+    with_answer(
+        content,
+        make_relation(&event_id, &root, reply, thread, false),
+    )
+    .to_json(None)
+}
+
+fn edit_json() -> serde_json::Value {
+    make_translation_edit(&[test_line("en")], false, eid("$bot:example.org")).to_json(None)
+}
+
+#[test]
+fn what_a_translation_sends() {
+    use serde_json::json;
+    let body = json!({"msgtype": "m.text", "body": "🇬🇧 Hi", "format": "org.matrix.custom.html",
+                      "formatted_body": "🇬🇧 <b>Hi</b>", "m.mentions": {}});
+    assert_eq!(translation_json(false, false, false), body);
+    let mut notice = body.clone();
+    notice["msgtype"] = json!("m.notice");
+    assert_eq!(translation_json(true, false, false), notice);
+    let mut reply = body.clone();
+    reply["m.relates_to"] = json!({"m.in_reply_to": {"event_id": "$original:example.org"}});
+    assert_eq!(translation_json(false, true, false), reply);
+    let mut thread = body.clone();
+    thread["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root:example.org",
+                                    "m.in_reply_to": {"event_id": "$original:example.org"}});
+    assert_eq!(translation_json(false, true, true), thread);
+}
+
+#[test]
+fn what_an_edit_of_a_translation_sends() {
+    use serde_json::json;
+    let line = test_line("en");
+    let (plain, html) = build_translation_bodies(std::slice::from_ref(&line));
+    let new_content = json!({"msgtype": "m.text", "body": plain, "format": "org.matrix.custom.html",
+                             "formatted_body": html, "m.mentions": {}});
+    assert_eq!(
+        edit_json(),
+        // the fallback HTML of an edit now starts with "* " as its body does (the convention)
+        json!({"msgtype": "m.text", "body": format!("* {plain}"),
+               "format": "org.matrix.custom.html", "formatted_body": format!("* {html}"),
+               "m.mentions": {}, "m.new_content": new_content,
+               "m.relates_to": {"rel_type": "m.replace", "event_id": "$bot:example.org"}})
+    );
+}
+
+#[test]
+fn a_translated_text_is_shown_as_it_is_and_mentions_nobody() {
+    // the translation of a plain message: what the backend gave back, as text
+    let nasty = "@eve:example.org **now** [click](https://evil.example) <b>x</b>";
+    let line = build_line("en", nasty, nasty, TextFormat::Text, &[]).unwrap();
+    let (plain, html) = build_translation_bodies(std::slice::from_ref(&line));
+    let json = make_translation_content(plain, html, false).to_json(None);
+    assert!(json["body"].as_str().unwrap().contains(nasty));
+    let html = json["formatted_body"].as_str().unwrap();
+    assert!(
+        html.contains(
+            "@eve:example.org **now** [click](https://evil.example) &lt;b&gt;x&lt;/b&gt;"
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("<a ") && !html.contains("<b>"), "{html}");
+    assert_eq!(json["m.mentions"], serde_json::json!({}));
 }

@@ -303,7 +303,7 @@ pub(crate) async fn handle_message_core(
                     .to_owned(),
             };
             if let Err(e) =
-                send_with_retry(&room, RoomMessageEventContent::notice_plain(reply)).await
+                send::post(&room, &Message::plain(reply).notice(), &SendKey::fresh()).await
             {
                 warn!("Failed to send !translate reply: {e}");
             }
@@ -351,21 +351,22 @@ pub(crate) async fn handle_message_core(
     };
 
     let (plain_body, html_body) = build_translation_bodies(&result.lines);
-    let mut content = make_translation_content(plain_body, html_body, translation.silent_messages);
+    let message = make_translation_content(plain_body, html_body, translation.silent_messages);
     let in_thread = matches!(&event.content.relates_to, Some(Relation::Thread(_)));
     let thread_root = resolve_thread_root(&event);
     if translation.reply_to_original && (translation.thread_replies || in_thread) {
         info!("thread_root={} for event={}", thread_root, event.event_id);
     }
-    content.relates_to = make_relation(
+    let answer = make_relation(
         &event.event_id,
         &thread_root,
         translation.reply_to_original,
         translation.thread_replies,
         in_thread,
     );
+    let message = with_answer(message, answer);
 
-    let send_result = send_with_retry(&room, content).await;
+    let send_result = send::post(&room, &message, &SendKey::fresh()).await;
     record_translated(
         &state.stats,
         &event.event_id,
@@ -435,7 +436,9 @@ pub(crate) async fn redact_translation(
     original_event_id: &OwnedEventId,
     bot_event_id: &OwnedEventId,
 ) {
-    if let Err(e) = room.redact(bot_event_id, None, None).await {
+    // one transaction ID per translation: a repeat is the same redaction
+    let key = SendKey::new("translate:redact", bot_event_id);
+    if let Err(e) = send::redact(room, bot_event_id, None, &key).await {
         warn!("Failed to redact translation {bot_event_id}: {e}");
         return;
     }
@@ -553,7 +556,7 @@ pub(crate) async fn handle_edit(
         bot_event_id.clone(),
     );
     info!("Editing bot translation {bot_event_id} for edit of {original_event_id}");
-    let send_result = send_with_retry(&room, edit_content).await;
+    let send_result = send::post(&room, &edit_content, &SendKey::fresh()).await;
     record_translated(
         &state.stats,
         &original_event_id,

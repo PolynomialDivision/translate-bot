@@ -266,19 +266,36 @@ pub(crate) fn make_relation(
     reply_to_original: bool,
     thread_replies: bool,
     in_thread: bool,
-) -> Option<Relation<RoomMessageEventContentWithoutRelation>> {
+) -> Option<AnswerTo> {
     if !reply_to_original {
         return None;
     }
     if in_thread || thread_replies {
-        Some(Relation::Thread(Thread::reply(
-            thread_root.clone(),
-            event_id.clone(),
-        )))
+        Some(AnswerTo::Thread {
+            root: thread_root.clone(),
+            event: event_id.clone(),
+        })
     } else {
-        Some(Relation::Reply(Reply::new(InReplyTo::new(
-            event_id.clone(),
-        ))))
+        Some(AnswerTo::Reply(event_id.clone()))
+    }
+}
+
+/// How a translation answers the original: a reply to it, or a reply in a thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AnswerTo {
+    Reply(OwnedEventId),
+    Thread {
+        root: OwnedEventId,
+        event: OwnedEventId,
+    },
+}
+
+/// `message` answering as `answer` says (none: standalone).
+pub(crate) fn with_answer(message: Message, answer: Option<AnswerTo>) -> Message {
+    match answer {
+        None => message,
+        Some(AnswerTo::Reply(event)) => message.reply_to(&event),
+        Some(AnswerTo::Thread { root, event }) => message.thread_reply(&root, &event),
     }
 }
 
@@ -286,38 +303,23 @@ pub(crate) fn make_relation(
 /// `silent = true` → `m.notice` (suppressed push, muted styling in most clients).
 /// `silent = false` → `m.text` (default behaviour).
 /// Carries an empty `m.mentions`: a name or `@room` in a translation notifies nobody.
-pub(crate) fn make_translation_content(
-    plain: String,
-    html: String,
-    silent: bool,
-) -> RoomMessageEventContent {
-    let mut content = if silent {
-        RoomMessageEventContent::notice_html(plain, html)
+pub(crate) fn make_translation_content(plain: String, html: String, silent: bool) -> Message {
+    let message = Message::html(plain, html);
+    if silent {
+        message.notice()
     } else {
-        RoomMessageEventContent::text_html(plain, html)
-    };
-    content.mentions = Some(Mentions::new());
-    content
+        message
+    }
 }
 
-/// An `m.replace` of the bot's translation `bot_event_id` with `lines`, keeping its msgtype.
+/// An `m.replace` of the bot's translation `bot_event_id` with `lines`, keeping its msgtype;
+/// it notifies nobody.
 pub(crate) fn make_translation_edit(
     lines: &[TranslatedLine],
     silent: bool,
     bot_event_id: OwnedEventId,
-) -> RoomMessageEventContent {
+) -> Message {
     let (body, html) = build_translation_bodies(lines);
-    let msgtype = if silent {
-        MessageType::Notice(NoticeMessageEventContent::html(body.clone(), html.clone()))
-    } else {
-        MessageType::Text(TextMessageEventContent::html(body.clone(), html.clone()))
-    };
-    let mut new_content = RoomMessageEventContentWithoutRelation::new(msgtype);
-    new_content.mentions = Some(Mentions::new());
-    let mut edit = make_translation_content(format!("* {body}"), html, silent);
-    edit.relates_to = Some(Relation::Replacement(Replacement::new(
-        bot_event_id,
-        new_content,
-    )));
-    edit
+    make_translation_content(body, html, silent)
+        .edit(&bot_event_id, mxbot_common::format::Notify::Nobody)
 }

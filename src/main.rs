@@ -34,8 +34,9 @@ use std::{
 use mxbot_common::{
     admin::Dispatch,
     config::{MatrixConfig, SecurityConfig},
+    format::Message,
     matrix_sdk,
-    send::send_with_retry,
+    send::{self, SendKey},
     Bot,
 };
 
@@ -46,18 +47,13 @@ use futures_util::future::{join_all, BoxFuture, FutureExt};
 use matrix_sdk::{
     deserialized_responses::EncryptionInfo,
     ruma::{
-        events::{
-            relation::{InReplyTo, Replacement, Reply, Thread},
-            room::{
-                encrypted::OriginalSyncRoomEncryptedEvent,
-                message::{
-                    FormattedBody, MessageFormat, MessageType, NoticeMessageEventContent,
-                    OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
-                    RoomMessageEventContentWithoutRelation, TextMessageEventContent,
-                },
-                redaction::OriginalSyncRoomRedactionEvent,
+        events::room::{
+            encrypted::OriginalSyncRoomEncryptedEvent,
+            message::{
+                FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
+                RoomMessageEventContentWithoutRelation,
             },
-            Mentions,
+            redaction::OriginalSyncRoomRedactionEvent,
         },
         OwnedEventId, UserId,
     },
