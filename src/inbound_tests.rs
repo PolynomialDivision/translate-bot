@@ -8,7 +8,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
         TransactionId, UserId,
     },
-    testing::{events, security, sync_timeline, wiremock, Homeserver, Sent},
+    testing::{deliver, events, security, wiremock, Homeserver, Sent},
 };
 use serde_json::{json, Value};
 
@@ -20,11 +20,15 @@ const GERMAN: &str = "Hallo zusammen, wie geht es euch heute? Ich koche heute Ab
 const GERMAN_EDITED: &str =
     "Hallo zusammen, wie geht es euch heute? Ich koche heute Abend einen Eintopf.";
 
-/// A LibreTranslate backend that answers `[<target>] <text>`.
-struct Echo;
+/// A LibreTranslate backend that answers `[<target>] <text>`, or 503 while it is down.
+#[derive(Clone, Default)]
+struct Echo(Arc<std::sync::atomic::AtomicBool>);
 
 impl wiremock::Respond for Echo {
     fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        if self.0.load(Ordering::SeqCst) {
+            return wiremock::ResponseTemplate::new(503);
+        }
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         wiremock::ResponseTemplate::new(200).set_body_json(json!({
             "translatedText": format!("[{}] {}", body["target"].as_str().unwrap(), body["q"].as_str().unwrap()),
@@ -35,7 +39,9 @@ impl wiremock::Respond for Echo {
 struct Bench {
     server: Homeserver,
     _backend: wiremock::MockServer,
+    backend_down: Arc<std::sync::atomic::AtomicBool>,
     state: BotState,
+    inbound: mxbot_common::dispatch::Inbound,
     store: std::path::PathBuf,
 }
 
@@ -65,13 +71,14 @@ async fn translate_bot() -> Bench {
     server.join(&bot, room(ROOM)).await;
     server.accept_sends().await;
     let backend = wiremock::MockServer::start().await;
+    let echo = Echo::default();
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/translate"))
-        .respond_with(Echo)
+        .respond_with(echo.clone())
         .mount(&backend)
         .await;
     let translation: TranslationConfig =
-        toml::from_str("langs = [\"de\", \"en\"]\nmin_confidence = 0.0").unwrap();
+        toml::from_str("langs = [\"de\", \"en\"]\nmin_confidence = 0.0\nmax_attempts = 1").unwrap();
     let db = Db::open_in_memory().unwrap();
     let state = BotState {
         lt_url: backend.uri(),
@@ -81,19 +88,19 @@ async fn translate_bot() -> Bench {
         room_translations: HashMap::new(),
         http: reqwest::Client::new(),
         bot,
-        // a second back: the events' timestamps have milliseconds only
-        startup_time: SystemTime::now() - Duration::from_secs(1),
         inflight: Arc::new(Semaphore::new(8)),
         stats: Arc::new(Stats::new(db.clone())),
         db,
         pending_translations: Arc::new(std::sync::Mutex::new(HashMap::new())),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
-    install_handlers(&state);
+    let inbound = inbound(&state).start().await.unwrap();
     Bench {
         server,
         _backend: backend,
+        backend_down: echo.0,
         state,
+        inbound,
         store,
     }
 }
@@ -101,14 +108,14 @@ async fn translate_bot() -> Bench {
 impl Bench {
     /// `events` in the room, one sync, handled.
     async fn deliver(&self, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.state.bot.client,
+            &self.inbound,
             room(ROOM),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     async fn sent(&self) -> Vec<Sent> {
@@ -185,7 +192,13 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
         .await;
     let sent = described(&bench.sent().await);
     let translation = format!("🇬🇧 [en] {GERMAN}");
-    assert_eq!(sent.len(), 2, "{sent:?}");
+    // since the move: a message older than the start that a live sync brings is translated
+    // (no cut-off at the start; what came while the bot was down the first sync took)
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent.contains(&line(&translation, "m.thread", "$old")),
+        "{sent:?}"
+    );
     assert!(
         sent.contains(&line(&translation, "m.thread", "$de")),
         "{sent:?}"
@@ -205,7 +218,7 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
 
     // the same event once more is no second translation
     bench.deliver(vec![original]).await;
-    assert_eq!(bench.sent().await.len(), 2);
+    assert_eq!(bench.sent().await.len(), 3);
 
     // an edit edits the translation, a redaction takes it back
     bench
@@ -226,7 +239,7 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
         .await;
     let sent = described(&bench.sent().await);
     assert_eq!(
-        sent[2..],
+        sent[3..],
         [
             line(
                 &format!("* 🇬🇧 [en] {GERMAN_EDITED}"),
@@ -266,4 +279,85 @@ async fn an_undecryptable_message_is_counted() {
         1
     );
     assert!(bench.sent().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_redaction_that_names_its_target_only_in_the_content_takes_the_translation_back() {
+    let bench = translate_bot().await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let translation_id = bench
+        .state
+        .db
+        .lookup_translation("$de")
+        .await
+        .unwrap()
+        .unwrap();
+    // room version 11 and later: `redacts` in the content, none at the top
+    let redaction = Raw::new(&json!({
+        "type": "m.room.redaction",
+        "event_id": "$gone",
+        "sender": ALICE,
+        "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+        "content": {"redacts": "$de"},
+    }))
+    .unwrap()
+    .cast_unchecked();
+    bench.deliver(vec![redaction]).await;
+    assert_eq!(
+        described(&bench.sent().await)[1..],
+        [line("redact", "-", &translation_id)]
+    );
+}
+
+#[tokio::test]
+async fn a_message_the_backend_failed_is_translated_five_minutes_later_also_after_a_restart() {
+    let bench = translate_bot().await;
+    bench.backend_down.store(true, Ordering::SeqCst);
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    assert!(bench.sent().await.is_empty());
+
+    // the bot ends and starts again 6 minutes later; the backend is back
+    bench.inbound.abort();
+    bench.backend_down.store(false, Ordering::SeqCst);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/event/"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "type": "m.room.message",
+            "event_id": "$de",
+            "room_id": ROOM,
+            "sender": ALICE,
+            "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+            "content": {"msgtype": "m.text", "body": GERMAN},
+        })))
+        .mount(bench.server.server().server())
+        .await;
+    let later = inbound(&bench.state)
+        .clock(|| SystemTime::now() + Duration::from_secs(6 * 60))
+        .start()
+        .await
+        .unwrap();
+    later.settled().await;
+    assert_eq!(
+        described(&bench.sent().await),
+        [line(&format!("🇬🇧 [en] {GERMAN}"), "m.thread", "$de")]
+    );
+    assert_eq!(bench.state.stats.late_retries.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        bench
+            .state
+            .stats
+            .late_retries_succeeded
+            .load(Ordering::Relaxed),
+        1
+    );
 }

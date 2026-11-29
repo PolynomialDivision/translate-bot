@@ -789,7 +789,7 @@ fn stats_record_skip_increments_reason_counter() {
     let stats = Stats::new(Db::open_in_memory().unwrap());
     stats.record_skip(SkipReason::BelowConfidence);
     stats.record_skip(SkipReason::BelowConfidence);
-    stats.record_skip(SkipReason::Backlog);
+    stats.record_skip(SkipReason::EmptyText);
     let snapshot = stats.skipped_snapshot();
     assert_eq!(
         snapshot
@@ -801,7 +801,7 @@ fn stats_record_skip_increments_reason_counter() {
     assert_eq!(
         snapshot
             .iter()
-            .find(|(reason, _)| *reason == "backlog")
+            .find(|(reason, _)| *reason == "empty_text")
             .map(|(_, count)| *count),
         Some(1)
     );
@@ -2285,8 +2285,8 @@ fn an_edit_with_nothing_left_to_translate_replaces_nothing_and_redacts() {
 
 // ── Late retries (B5) ────────────────────────────────────────────────────
 
-#[tokio::test(start_paused = true)]
-async fn a_transient_failure_is_retried_at_five_minutes_and_not_again() {
+#[tokio::test]
+async fn a_transient_failure_is_tried_again_at_five_then_twenty_minutes() {
     let harness = Harness::new();
     let source = source_content(&MessageType::Text(formatted_text())).unwrap();
     let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2308,46 +2308,20 @@ async fn a_transient_failure_is_retried_at_five_minutes_and_not_again() {
     };
     assert!(should_retry_later(&failure));
 
+    // the pipeline hands it over again after 5 minutes, then after 15 more (20 in all)
+    assert_eq!(
+        retry_after_failure(mxbot_common::dispatch::Origin::Live),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        retry_after_failure(mxbot_common::dispatch::Origin::Retry),
+        Duration::from_secs(15 * 60)
+    );
     down.store(false, Ordering::SeqCst);
-    let started = tokio::time::Instant::now();
-    let attempts = std::sync::Mutex::new(Vec::new());
-    let (h, t, s) = (&harness, &translator, &source);
-    run_late_retries(&LATE_RETRIES_AFTER_FAILURE, &harness.stats, || {
-        attempts.lock().unwrap().push(started.elapsed());
-        async move {
-            match h.run(t, s).await {
-                Ok(_) => Reprocessed::Ran(CoreOutcome::Translated),
-                Err(e) => panic!("{e:?}"),
-            }
-        }
-    })
-    .await;
-    assert_eq!(*attempts.lock().unwrap(), [Duration::from_secs(300)]);
-    assert_eq!(harness.stats.late_retries.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        harness.stats.late_retries_succeeded.load(Ordering::Relaxed),
-        1
-    );
+    assert!(harness.run(&translator, &source).await.is_ok());
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_undecryptable_event_is_retried_twice_at_most() {
-    let stats = Stats::new(Db::open_in_memory().unwrap());
-    let started = tokio::time::Instant::now();
-    let attempts = std::sync::Mutex::new(Vec::new());
-    run_late_retries(&LATE_RETRIES_UNDECRYPTABLE, &stats, || {
-        attempts.lock().unwrap().push(started.elapsed());
-        async { Reprocessed::Undecryptable }
-    })
-    .await;
-    assert_eq!(
-        *attempts.lock().unwrap(),
-        [Duration::from_secs(30), Duration::from_secs(300)]
-    );
-    assert_eq!(stats.late_retries_succeeded.load(Ordering::Relaxed), 0);
-}
-
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_event_translated_in_the_meantime_is_skipped_as_already_translated() {
     let db = Db::open_in_memory().unwrap();
     let stats = Stats::new(db.clone());
@@ -2356,22 +2330,16 @@ async fn an_event_translated_in_the_meantime_is_skipped_as_already_translated() 
         .await
         .unwrap();
     let ran = AtomicUsize::new(0);
-    let (db_ref, stats_ref, event_ref, ran_ref) = (&db, &stats, &event_id, &ran);
-    run_late_retries(&LATE_RETRIES_AFTER_FAILURE, &stats, move || {
-        reprocess_unless_translated(
-            db_ref,
-            stats_ref,
-            "!room:example.org",
-            event_ref,
-            async move {
-                ran_ref.fetch_add(1, Ordering::SeqCst);
-                Reprocessed::Ran(CoreOutcome::Translated)
-            },
-        )
+    let outcome = reprocess_unless_translated(&db, &stats, "!room:example.org", &event_id, async {
+        ran.fetch_add(1, Ordering::SeqCst);
+        Reprocessed::Ran(CoreOutcome::Translated)
     })
     .await;
+    assert_eq!(
+        outcome,
+        Reprocessed::AlreadyTranslated("$bot:example.org".to_owned())
+    );
     assert_eq!(ran.load(Ordering::SeqCst), 0);
-    assert_eq!(stats.late_retries.load(Ordering::Relaxed), 1);
     assert!(stats
         .skipped_snapshot()
         .contains(&("already_translated", 1)));

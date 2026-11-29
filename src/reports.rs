@@ -152,25 +152,8 @@ pub(crate) enum Reprocessed {
     Ran(CoreOutcome),
 }
 
-impl Reprocessed {
-    pub(crate) fn succeeded(&self) -> bool {
-        *self == Self::Ran(CoreOutcome::Translated)
-    }
-
-    /// Whether a later attempt could end differently.
-    pub(crate) fn worth_another_try(&self) -> bool {
-        matches!(
-            self,
-            Self::CheckFailed(_)
-                | Self::FetchFailed(_)
-                | Self::Undecryptable
-                | Self::Ran(CoreOutcome::Failed { retry_later: true })
-        )
-    }
-}
-
-/// Runs `run` unless `event_id` already has a translation: the dedup lookup keeps retries,
-/// by hand or by timer, from ever producing a second translation.
+/// Runs `run` unless `event_id` already has a translation: the dedup lookup keeps a retry by
+/// hand from ever producing a second translation.
 pub(crate) async fn reprocess_unless_translated(
     db: &Db,
     stats: &Stats,
@@ -197,8 +180,8 @@ pub(crate) async fn reprocess_unless_translated(
 }
 
 /// Fetches `event_id` again (re-attempting decryption with the keys available now) and runs it
-/// through `handle_message_core`, bypassing the backlog cut-off. Shared by `!translate retry`
-/// and the late retries.
+/// through `handle_message_core`: `!translate retry`, by hand. (Late decryption and the retries
+/// after a failure are the inbound pipeline's.)
 pub(crate) async fn reprocess_event(
     state: &BotState,
     room: &Room,

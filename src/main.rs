@@ -34,8 +34,8 @@ use std::{
 };
 
 use mxbot_common::{
-    admin::Dispatch,
     config::{MatrixConfig, SecurityConfig},
+    dispatch::{self, Edit, Event, InboundBuilder, Origin, Redaction, Said, Undecryptable},
     format::Message,
     matrix_sdk,
     send::{self, SendKey},
@@ -47,19 +47,14 @@ use db::{Db, DbEventOutcome};
 use anyhow::{Context, Result};
 use futures_util::future::{join_all, BoxFuture, FutureExt};
 use matrix_sdk::{
-    deserialized_responses::EncryptionInfo,
     ruma::{
-        events::room::{
-            encrypted::OriginalSyncRoomEncryptedEvent,
-            message::{
-                FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
-                RoomMessageEventContentWithoutRelation,
-            },
-            redaction::OriginalSyncRoomRedactionEvent,
+        events::room::message::{
+            FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
+            RoomMessageEventContentWithoutRelation,
         },
         OwnedEventId, UserId,
     },
-    Room, RoomState,
+    Room,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -77,7 +72,6 @@ struct BotState {
     room_translations: HashMap<String, RoomTranslationConfig>,
     http: reqwest::Client,
     bot: Bot,
-    startup_time: SystemTime,
     // Caps concurrent in-flight message handlers to bound task/connection growth.
     inflight: Arc<Semaphore>,
     // Caps translation requests to ltengine (the /detect fallback is not limited).
@@ -99,6 +93,7 @@ struct BotState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("translate_bot");
 
     let config: Config =
@@ -129,17 +124,11 @@ async fn main() -> Result<()> {
     // that is still within the configured request_timeout_secs.
     let http_timeout = Duration::from_secs(config.translation.request_timeout_secs.max(300) + 30);
 
-    let mut state = BotState {
+    let state = BotState {
         lt_url: config.libretranslate.url.trim_end_matches('/').to_owned(),
         lt_api_key: config.libretranslate.api_key,
         translation: config.translation,
         room_translations: config.room_translations,
-        // Placeholder: the real cutoff is set below, once handlers are about
-        // to be registered. It must not be captured this early: everything
-        // above (session restore, the ltengine probe, sync_once itself) can
-        // take several seconds, and a live message sent during that window
-        // would otherwise be misclassified as backlog and silently dropped.
-        startup_time: SystemTime::now(),
         http: reqwest::Client::builder()
             .timeout(http_timeout)
             .build()
@@ -190,20 +179,11 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Advance the sync token past ordinary workload events from downtime before
-    // registering those handlers (also joins invites received while offline).
+    // The pipeline starts after the first sync: what came while the bot was down is not
+    // translated (no catch-up yet). The sync also joins invites received while offline.
     info!("Starting sync...");
     bot.initial_sync().await;
-
-    // Recompute the backlog cutoff now, right before handlers that act on it
-    // are registered. sync_once (the primary backlog defence) has already
-    // drained pre-restart history above without any handlers installed to
-    // react to it; this belt-and-suspenders check in handle_message should
-    // therefore only ever catch messages older than *this* point, not
-    // messages merely older than process start.
-    state.startup_time = SystemTime::now();
-
-    install_handlers(&state);
+    inbound(&state).start().await?;
 
     let stats = Arc::clone(&state.stats);
     bot.run_with(move || {
@@ -212,144 +192,51 @@ async fn main() -> Result<()> {
     .await
 }
 
-/// Messages (admin commands and translation), undecryptable events and redactions.
-fn install_handlers(state: &BotState) {
-    let bot = state.bot.clone();
-    // In-room messages: admin commands and translation. Verification requests
-    // are consumed by mxbot-common's transport-independent handlers.
-    bot.client.add_event_handler({
-        let state = state.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let state = state.clone();
+/// What the bot receives (the admin console runs in the pipeline): messages and their edits
+/// (admin commands and translation), redactions, and word of an event that cannot be read yet
+/// (it comes to its handler once its key is there).
+fn inbound(state: &BotState) -> InboundBuilder {
+    let (messages, edits, redactions, unreadable) =
+        (state.clone(), state.clone(), state.clone(), state.clone());
+    state
+        .bot
+        .inbound()
+        .on_message(move |event: Event, _: Said| handle_message(messages.clone(), event))
+        .on_edit(move |event: Event, _: Edit| handle_message(edits.clone(), event))
+        .on_redaction(move |event: Event, redaction: Redaction| {
+            // Redactions take an inflight slot like messages: `handle_redaction` can wait up to
+            // `PENDING_TRANSLATION_WAIT` for a same-event translation still in flight.
+            let state = redactions.clone();
             async move {
-                debug!(
-                    "Received room message {} from {} in {}",
-                    ev.event_id,
-                    ev.sender,
-                    room.room_id()
-                );
-
-                if let MessageType::VerificationRequest(_) = &ev.content.msgtype {
+                let Some(redacted_id) = redaction.target else {
+                    warn!("Redaction event has no `redacts` field, ignoring");
                     return;
-                }
-
-                if ev.sender == state.bot.user_id {
-                    return;
-                }
-
-                // Shared admin console (verification, settings, status).
-                if room.state() == RoomState::Joined
-                    && state
-                        .bot
-                        .admin
-                        .handle(&room, &ev, encryption.as_ref())
-                        .await
-                        == Dispatch::Handled
-                {
-                    return;
-                }
-
-                state.stats.events_seen.fetch_add(1, Ordering::Relaxed);
-
-                if room.state() != RoomState::Joined {
-                    warn!(
-                        "Ignoring {} in {}: room state is {:?}, not Joined",
-                        ev.event_id,
-                        room.room_id(),
-                        room.state()
-                    );
-                    record_skip(
-                        &state.stats,
-                        &ev.event_id,
-                        room.room_id().as_str(),
-                        Some(ev.sender.as_str()),
-                        ev.content.msgtype.msgtype(),
-                        "n/a",
-                        SkipReason::RoomNotJoined,
-                    );
-                    return;
-                }
-
-                let inflight = Arc::clone(&state.inflight);
-                tokio::spawn(async move {
-                    // Acquire a slot before starting: bounds concurrent HTTP connections
-                    // to ltengine and prevents unbounded task accumulation when it is slow.
-                    let _permit = inflight.acquire_owned().await;
-                    handle_message(state, room, ev).await;
-                });
+                };
+                let _permit = Arc::clone(&state.inflight).acquire_owned().await;
+                handle_redaction(state, event.room, redacted_id).await;
             }
-        }
-    });
-
-    // Events matrix-sdk-crypto could not decrypt stay shaped as m.room.encrypted
-    // and are dispatched here instead of to the OriginalSyncRoomMessageEvent
-    // handler above (which only ever sees plaintext: the SDK recasts an event
-    // to its plaintext type before dispatch, precisely when decryption
-    // succeeded). Without this handler, undecryptable events were completely
-    // invisible: no log, no counter, nothing. matrix-sdk can later re-decrypt
-    // an event once a key arrives (see its `redecryptor`), but that does not
-    // re-invoke event handlers: the late retries fetch the event again after
-    // 30 s and 5 min, when the key has usually arrived.
-    bot.client.add_event_handler({
-        let state = state.clone();
-        move |ev: OriginalSyncRoomEncryptedEvent, room: Room| {
-            let state = state.clone();
+        })
+        .on_undecryptable(move |event: Event, _: Undecryptable| {
+            let state = unreadable.clone();
             async move {
-                if ev.sender == state.bot.user_id {
-                    return;
-                }
                 warn!(
-                    "Unable to decrypt {} from {} in {}: translation skipped for now",
-                    ev.event_id,
-                    ev.sender,
-                    room.room_id()
+                    "Unable to decrypt {} from {} in {}: translation waits for its key",
+                    event.event_id,
+                    event.sender,
+                    event.room.room_id()
                 );
                 state.stats.decrypt_failures.fetch_add(1, Ordering::Relaxed);
                 record_skip(
                     &state.stats,
-                    &ev.event_id,
-                    room.room_id().as_str(),
-                    Some(ev.sender.as_str()),
+                    &event.event_id,
+                    event.room.room_id().as_str(),
+                    Some(event.sender.as_str()),
                     "m.room.encrypted",
                     "n/a",
                     SkipReason::DecryptFailed,
                 );
-                // The late retries bypass the backlog cut-off: only for events after it.
-                let live = ev
-                    .origin_server_ts
-                    .to_system_time()
-                    .is_none_or(|time| time >= state.startup_time);
-                if live {
-                    schedule_late_retries(&state, &room, ev.event_id, &LATE_RETRIES_UNDECRYPTABLE);
-                }
             }
-        }
-    });
-
-    // Redactions: if a user deletes their original message, delete the bot's
-    // translation too, including thread replies that would otherwise be orphaned.
-    // Spawned (with the same inflight permit as regular messages) rather than
-    // run inline: `handle_redaction` can wait up to `PENDING_TRANSLATION_WAIT`
-    // for a same-event translation still in flight, and that must not block
-    // the sync loop from dispatching the rest of this (or the next) batch.
-    bot.client.add_event_handler({
-        let state = state.clone();
-        move |ev: OriginalSyncRoomRedactionEvent, room: Room| {
-            let state = state.clone();
-            async move {
-                // `redacts` can be None in some room versions / federation edge cases.
-                let Some(redacted_id) = ev.redacts.clone() else {
-                    warn!("Redaction event has no `redacts` field, ignoring");
-                    return;
-                };
-                let inflight = Arc::clone(&state.inflight);
-                tokio::spawn(async move {
-                    let _permit = inflight.acquire_owned().await;
-                    handle_redaction(state, room, redacted_id).await;
-                });
-            }
-        }
-    });
+        })
 }
 
 /// Rooms with a language the local detector does not know ask the backend's `/detect`.

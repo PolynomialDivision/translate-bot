@@ -75,9 +75,9 @@ min_confidence = 0.5
 # message is sent as HTML and, only after a failure that is not transient
 # (rejected, empty, 4xx), once more as plain text.
 # When every target failed transiently or by the overall deadline (the backend
-# restarting, say), the message is tried again after 5 and 20 minutes; a
-# message that could not be decrypted when it arrived after 30 seconds and
-# 5 minutes. These late retries live in memory and end with a restart.
+# restarting, say), the message is tried again after 5 and 20 minutes, also
+# across a restart; a message that could not be decrypted when it arrived is
+# translated once its key comes (within an hour).
 # request_timeout_secs = 60
 # max_attempts = 3
 # retry_initial_backoff_ms = 250

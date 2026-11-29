@@ -83,7 +83,7 @@ pub(crate) async fn lookup_translation_awaiting_pending(
     db.lookup_translation(original_event_id).await
 }
 
-/// How handling one event ended, for the late retries.
+/// How handling one event ended, for the retries after a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoreOutcome {
     Translated,
@@ -158,42 +158,38 @@ pub(crate) fn source_content(msgtype: &MessageType) -> Result<SourceContent, Ski
     })
 }
 
-/// A new message, as delivered by sync: skipped when it predates the start-up cut-off, retried
-/// later when every target failed for a passing reason.
-pub(crate) async fn handle_message(
-    state: BotState,
-    room: Room,
-    event: OriginalSyncRoomMessageEvent,
-) {
-    // Belt-and-suspenders: skip any event that predates the cutoff captured
-    // just before handlers were registered (see `main`). The primary defence
-    // is sync_once running before handlers are registered at all, which
-    // prevents backlog events from reaching this function in the first
-    // place; this check only catches whatever slips through that.
-    //
-    // This check lives here rather than in handle_message_core so that
-    // `!translate retry` and the late retries (which reprocess an old event)
-    // can call handle_message_core directly and bypass it.
-    if let Some(event_time) = event.origin_server_ts.to_system_time() {
-        if event_time < state.startup_time {
-            info!("Skipping backlog message {} (pre-startup)", event.event_id);
-            record_skip(
-                &state.stats,
-                &event.event_id,
-                room.room_id().as_str(),
-                Some(event.sender.as_str()),
-                event.content.msgtype.msgtype(),
-                "n/a",
-                SkipReason::Backlog,
-            );
-            return;
-        }
+/// A message or an edit from the pipeline (live, decrypted late, or due again after a failure):
+/// an inflight slot, then [`handle_message_core`]; a failure for a passing reason is handed over
+/// again later ([`RETRY_AFTER_FAILURE`]).
+pub(crate) async fn handle_message(state: BotState, event: Event) -> dispatch::Outcome {
+    let Some(message) = event.message_event() else {
+        return dispatch::Outcome::Done;
+    };
+    debug!(
+        "Received room message {} from {} in {}",
+        event.event_id,
+        event.sender,
+        event.room.room_id()
+    );
+    state.stats.events_seen.fetch_add(1, Ordering::Relaxed);
+    let late = matches!(event.origin, Origin::Retry | Origin::LateDecrypted);
+    if late {
+        info!("Late retry of {} ({:?})", event.event_id, event.origin);
+        state.stats.late_retries.fetch_add(1, Ordering::Relaxed);
     }
-
-    let event_id = event.event_id.clone();
-    let outcome = handle_message_core(state.clone(), room.clone(), event).await;
-    if outcome == (CoreOutcome::Failed { retry_later: true }) {
-        schedule_late_retries(&state, &room, event_id, &LATE_RETRIES_AFTER_FAILURE);
+    let _permit = Arc::clone(&state.inflight).acquire_owned().await;
+    let outcome = handle_message_core(state.clone(), event.room.clone(), message).await;
+    if late && outcome == CoreOutcome::Translated {
+        state
+            .stats
+            .late_retries_succeeded
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    match outcome {
+        CoreOutcome::Failed { retry_later: true } => {
+            dispatch::Outcome::RetryIn(retry_after_failure(event.origin))
+        }
+        _ => dispatch::Outcome::Done,
     }
 }
 
@@ -578,58 +574,16 @@ pub(crate) async fn handle_edit(
     }
 }
 
-/// Late retries of an event that could not be decrypted at sync time (its key often arrives
-/// seconds later), counted from the failure.
-pub(crate) const LATE_RETRIES_UNDECRYPTABLE: [Duration; 2] =
-    [Duration::from_secs(30), Duration::from_secs(5 * 60)];
-/// Late retries of a message whose every target failed transiently or by the overall deadline
-/// (the backend restarting, say), counted from the failure.
-pub(crate) const LATE_RETRIES_AFTER_FAILURE: [Duration; 2] =
-    [Duration::from_secs(5 * 60), Duration::from_secs(20 * 60)];
+/// When a message whose every target failed transiently or by the overall deadline (the
+/// backend restarting, say) is tried again: 5 minutes after the first failure, 15 after the
+/// second (20 in all); a third is given up (the pipeline's `retries`, 3 in all).
+pub(crate) const RETRY_AFTER_FAILURE: [Duration; 2] =
+    [Duration::from_secs(5 * 60), Duration::from_secs(15 * 60)];
 
-/// Calls `attempt` at each of `delays` after now until one succeeds or a further try could not
-/// end differently.
-pub(crate) async fn run_late_retries<F, Fut>(delays: &[Duration], stats: &Stats, mut attempt: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Reprocessed>,
-{
-    let start = tokio::time::Instant::now();
-    for delay in delays {
-        tokio::time::sleep_until(start + *delay).await;
-        stats.late_retries.fetch_add(1, Ordering::Relaxed);
-        let outcome = attempt().await;
-        if outcome.succeeded() {
-            stats.late_retries_succeeded.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if !outcome.worth_another_try() {
-            return;
-        }
+/// The wait before the next try of a message that failed when handed over as `origin`.
+pub(crate) fn retry_after_failure(origin: Origin) -> Duration {
+    match origin {
+        Origin::Retry => RETRY_AFTER_FAILURE[1],
+        _ => RETRY_AFTER_FAILURE[0],
     }
-}
-
-/// Reprocesses `event_id` at `delays` in a task of its own, in memory only (gone after a
-/// restart). Each attempt holds an `inflight` slot like a live message.
-pub(crate) fn schedule_late_retries(
-    state: &BotState,
-    room: &Room,
-    event_id: OwnedEventId,
-    delays: &'static [Duration],
-) {
-    info!("Scheduling late retries of {event_id} after {delays:?}");
-    let state = state.clone();
-    let room = room.clone();
-    tokio::spawn(async move {
-        let stats = Arc::clone(&state.stats);
-        run_late_retries(delays, &stats, || {
-            let (state, room, event_id) = (state.clone(), room.clone(), event_id.clone());
-            async move {
-                let _permit = state.inflight.acquire().await;
-                info!("Late retry of {event_id}");
-                reprocess_event(&state, &room, &event_id).await
-            }
-        })
-        .await;
-    });
 }

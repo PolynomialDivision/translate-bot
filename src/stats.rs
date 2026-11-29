@@ -7,8 +7,6 @@ use super::*;
 /// typo a reason string that then silently fails to aggregate correctly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SkipReason {
-    Backlog,
-    RoomNotJoined,
     UnsupportedMsgtype,
     NoCaption,
     EmptyText,
@@ -30,8 +28,6 @@ pub(crate) enum SkipReason {
 impl SkipReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Backlog => "backlog",
-            Self::RoomNotJoined => "room_not_joined",
             Self::UnsupportedMsgtype => "unsupported_msgtype",
             Self::NoCaption => "no_caption",
             Self::EmptyText => "empty_text",
