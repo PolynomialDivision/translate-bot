@@ -179,11 +179,17 @@ async fn main() -> Result<()> {
         }
     }
 
-    // The pipeline starts after the first sync: what came while the bot was down is not
-    // translated (no catch-up yet). The sync also joins invites received while offline.
+    // The pipeline starts before the first sync, which brings what came while the bot was down
+    // (translated as far back as `catch_up_minutes`) and joins invites received meanwhile.
+    // Catching up off: it starts after it, and nothing from then is translated.
     info!("Starting sync...");
-    bot.initial_sync().await;
-    inbound(&state).start().await?;
+    if state.translation.catch_up().is_some() {
+        inbound(&state).start().await?;
+        bot.initial_sync().await;
+    } else {
+        bot.initial_sync().await;
+        inbound(&state).start().await?;
+    }
 
     let stats = Arc::clone(&state.stats);
     bot.run_with(move || {
@@ -194,13 +200,16 @@ async fn main() -> Result<()> {
 
 /// What the bot receives (the admin console runs in the pipeline): messages and their edits
 /// (admin commands and translation), redactions, and word of an event that cannot be read yet
-/// (it comes to its handler once its key is there).
+/// (it comes to its handler once its key is there). What was sent while the bot was away, at
+/// its start or in a gap of the sync, as far back as `catch_up_minutes`.
 fn inbound(state: &BotState) -> InboundBuilder {
     let (messages, edits, redactions, unreadable) =
         (state.clone(), state.clone(), state.clone(), state.clone());
-    state
-        .bot
-        .inbound()
+    let mut builder = state.bot.inbound();
+    if let Some(window) = state.translation.catch_up() {
+        builder = builder.catch_up(window);
+    }
+    builder
         .on_message(move |event: Event, _: Said| handle_message(messages.clone(), event))
         .on_edit(move |event: Event, _: Edit| handle_message(edits.clone(), event))
         .on_redaction(move |event: Event, redaction: Redaction| {

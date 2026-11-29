@@ -75,6 +75,11 @@ pub(crate) struct TranslationConfig {
     /// captions are skipped too; a room's `ignore_users` adds to these.
     #[serde(default)]
     pub(crate) ignore_users: Vec<String>,
+    /// How far back the bot translates what was sent while it was away (minutes): at its
+    /// start and after a gap in the sync. Later than that after it was sent, a message or
+    /// edit is not translated. 0: nothing from while it was away.
+    #[serde(default = "default_catch_up_minutes")]
+    pub(crate) catch_up_minutes: u64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -130,6 +135,10 @@ pub(crate) fn default_translation_overall_timeout_secs() -> u64 {
     90
 }
 
+pub(crate) fn default_catch_up_minutes() -> u64 {
+    30
+}
+
 pub(crate) const DEFAULT_MAX_INPUT_CHARS: usize = 4_000;
 
 pub(crate) fn default_max_input_chars() -> usize {
@@ -151,7 +160,15 @@ impl Default for TranslationConfig {
             overall_timeout_secs: default_translation_overall_timeout_secs(),
             max_input_chars: default_max_input_chars(),
             ignore_users: Vec::new(),
+            catch_up_minutes: default_catch_up_minutes(),
         }
+    }
+}
+
+impl TranslationConfig {
+    /// [`Self::catch_up_minutes`]; `None`: off.
+    pub(crate) fn catch_up(&self) -> Option<Duration> {
+        (self.catch_up_minutes > 0).then(|| Duration::from_secs(self.catch_up_minutes * 60))
     }
 }
 

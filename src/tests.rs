@@ -978,6 +978,7 @@ fn room_translation_override_changes_only_langs() {
         overall_timeout_secs: 90,
         max_input_chars: 4_000,
         ignore_users: Vec::new(),
+        catch_up_minutes: 30,
     };
 
     let effective = effective_translation_config(&default, &rooms, "!room:example.org");

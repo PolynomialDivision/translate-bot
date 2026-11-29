@@ -57,6 +57,11 @@ fn room(id: &str) -> &RoomId {
 
 /// The bot in a room of German and English speakers, receiving as `main` does.
 async fn translate_bot() -> Bench {
+    translate_bot_started(SystemTime::now).await
+}
+
+/// [`translate_bot`], its pipeline going by `clock`.
+async fn translate_bot_started(clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Bench {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("translate-inbound-{}", TransactionId::new()));
     let bot = server
@@ -94,7 +99,7 @@ async fn translate_bot() -> Bench {
         pending_translations: Arc::new(std::sync::Mutex::new(HashMap::new())),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
-    let inbound = inbound(&state).start().await.unwrap();
+    let inbound = inbound(&state).clock(clock).start().await.unwrap();
     Bench {
         server,
         _backend: backend,
@@ -192,13 +197,9 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
         .await;
     let sent = described(&bench.sent().await);
     let translation = format!("🇬🇧 [en] {GERMAN}");
-    // since the move: a message older than the start that a live sync brings is translated
-    // (no cut-off at the start; what came while the bot was down the first sync took)
-    assert_eq!(sent.len(), 3, "{sent:?}");
-    assert!(
-        sent.contains(&line(&translation, "m.thread", "$old")),
-        "{sent:?}"
-    );
+    // since catching up has a window (30 minutes): a message that reaches the bot two days
+    // after it was sent is not translated
+    assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(
         sent.contains(&line(&translation, "m.thread", "$de")),
         "{sent:?}"
@@ -218,7 +219,7 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
 
     // the same event once more is no second translation
     bench.deliver(vec![original]).await;
-    assert_eq!(bench.sent().await.len(), 3);
+    assert_eq!(bench.sent().await.len(), 2);
 
     // an edit edits the translation, a redaction takes it back
     bench
@@ -239,7 +240,7 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
         .await;
     let sent = described(&bench.sent().await);
     assert_eq!(
-        sent[3..],
+        sent[2..],
         [
             line(
                 &format!("* 🇬🇧 [en] {GERMAN_EDITED}"),
@@ -484,4 +485,85 @@ async fn translate_retry_answers_and_translates_what_was_not_translated() {
         "m.thread",
         "$missed"
     )));
+}
+
+#[tokio::test]
+async fn what_came_while_the_bot_was_away_is_translated_once_within_the_window() {
+    // the bot ran an hour ago, stopped, and starts again now
+    let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    let bench = translate_bot_started(move || an_hour_ago).await;
+    let now = u64::from(MilliSecondsSinceUnixEpoch::now().0);
+    let at = |minutes_ago: u64| from(ALICE).server_ts(now - minutes_ago * 60_000);
+    let translated = || {
+        at(60)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()
+    };
+    bench.deliver(vec![translated()]).await;
+
+    bench.inbound.abort();
+    let restarted = inbound(&bench.state).start().await.unwrap();
+    // its first sync: what came meanwhile, the translated one again among it
+    deliver(
+        bench.server.server(),
+        &bench.state.bot.client,
+        &restarted,
+        room(ROOM),
+        vec![
+            translated(),
+            at(50)
+                .text_msg(GERMAN)
+                .event_id(event_id!("$stale"))
+                .into_raw_sync(),
+            at(10)
+                .text_msg(GERMAN)
+                .event_id(event_id!("$recent"))
+                .into_raw_sync(),
+        ],
+    )
+    .await;
+
+    // a gap in the sync: read back as far as the window, twice
+    let gap: Vec<Value> = [
+        at(5)
+            .text_msg(GERMAN_EDITED)
+            .event_id(event_id!("$gap"))
+            .into_raw_timeline(),
+        at(40)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$gap-too-old"))
+            .into_raw_timeline(),
+    ]
+    .iter()
+    .map(|event| serde_json::to_value(event).unwrap())
+    .collect();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/messages$"))
+        .and(wiremock::matchers::query_param("from", "before-the-gap"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"start": "before-the-gap", "chunk": gap})),
+        )
+        .mount(bench.server.server().server())
+        .await;
+    for _ in 0..2 {
+        mxbot_common::testing::deliver_after_gap(
+            bench.server.server(),
+            &bench.state.bot.client,
+            &restarted,
+            room(ROOM),
+            "before-the-gap",
+            vec![],
+        )
+        .await;
+    }
+    assert_eq!(
+        described(&bench.sent().await),
+        [
+            line(&format!("🇬🇧 [en] {GERMAN}"), "m.thread", "$de"),
+            line(&format!("🇬🇧 [en] {GERMAN}"), "m.thread", "$recent"),
+            line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$gap"),
+        ]
+    );
 }

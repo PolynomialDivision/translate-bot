@@ -78,6 +78,11 @@ min_confidence = 0.5
 # restarting, say), the message is tried again after 5 and 20 minutes, also
 # across a restart; a message that could not be decrypted when it arrived is
 # translated once its key comes (within an hour).
+# What was sent while the bot was away (stopped, or a gap in its sync) is
+# translated at its start or after the gap, as far back as catch_up_minutes; a
+# message or edit that reaches the bot later than that after it was sent is not
+# translated. 0: nothing from while it was away.
+# catch_up_minutes = 30
 # request_timeout_secs = 60
 # max_attempts = 3
 # retry_initial_backoff_ms = 250
