@@ -1809,7 +1809,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "anymap3",
  "as_variant",
@@ -1861,7 +1861,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-base"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
  "async-trait",
@@ -1889,7 +1889,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-common"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "eyeball-im",
  "futures-core",
@@ -1912,7 +1912,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-crypto"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "aes",
  "as_variant",
@@ -1950,7 +1950,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-indexeddb"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1982,7 +1982,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-sqlite"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
  "async-trait",
@@ -2010,7 +2010,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-store-encryption"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2110,7 +2110,7 @@ dependencies = [
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#c5156e3cc27d0d451b7da140cb744c172023e900"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#4e1ede410ada6c2ef3ec86863cdb6ce8e2c02c3d"
 dependencies = [
  "anyhow",
  "futures-util",
