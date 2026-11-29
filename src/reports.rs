@@ -140,7 +140,7 @@ pub(crate) async fn translate_debug_report(state: &BotState, arg: &str) -> Strin
     }
 }
 
-/// How a reprocessed event ended.
+/// How a retry by hand ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Reprocessed {
     /// The bot's translation of it.
@@ -149,7 +149,8 @@ pub(crate) enum Reprocessed {
     FetchFailed(String),
     Undecryptable,
     NotAMessage(String),
-    Ran(CoreOutcome),
+    /// Handed to the translation again, in its room's turn.
+    HandedOver,
 }
 
 /// Runs `run` unless `event_id` already has a translation: the dedup lookup keeps a retry by
@@ -179,52 +180,10 @@ pub(crate) async fn reprocess_unless_translated(
     }
 }
 
-/// Fetches `event_id` again (re-attempting decryption with the keys available now) and runs it
-/// through `handle_message_core`: `!translate retry`, by hand. (Late decryption and the retries
-/// after a failure are the inbound pipeline's.)
-pub(crate) async fn reprocess_event(
-    state: &BotState,
-    room: &Room,
-    event_id: &OwnedEventId,
-) -> Reprocessed {
-    reprocess_unless_translated(
-        &state.db,
-        &state.stats,
-        room.room_id().as_str(),
-        event_id,
-        async {
-            let timeline_event = match room.event(event_id, None).await {
-                Ok(ev) => ev,
-                Err(e) => return Reprocessed::FetchFailed(e.to_string()),
-            };
-            if timeline_event.kind.is_utd() {
-                return Reprocessed::Undecryptable;
-            }
-            let parsed: OriginalSyncRoomMessageEvent = match timeline_event
-                .kind
-                .raw()
-                .cast_ref_unchecked::<OriginalSyncRoomMessageEvent>()
-                .deserialize()
-            {
-                Ok(ev) => ev,
-                Err(e) => return Reprocessed::NotAMessage(e.to_string()),
-            };
-            // Boxed: handle_message_core can (transitively, via !translate retry)
-            // call back into itself, and an async fn can't recurse without indirection.
-            Reprocessed::Ran(
-                Box::pin(handle_message_core(state.clone(), room.clone(), parsed)).await,
-            )
-        },
-    )
-    .await
-}
-
-/// Re-processes a specific event through the normal translate-and-send
-/// pipeline. Refuses if `translation_map` already has an entry for it (the
-/// invariant this exists to serve: retrying must never create a duplicate
-/// translation: if one already exists, editing the original message is the
-/// correct way to update it). Also picks up events that couldn't be
-/// decrypted at sync time but can be decrypted now.
+/// Hands `event_id` to the translation once more through the inbound pipeline, which fetches it
+/// again (decrypting it with the keys there are now). Refuses if `translations` already has an
+/// entry for it: retrying must never create a duplicate translation (editing the original
+/// message is the way to update one).
 pub(crate) async fn translate_retry_command(state: &BotState, room: &Room, arg: &str) -> String {
     if arg.is_empty() {
         return "💡 Usage: !translate retry <event-id>".to_owned();
@@ -233,7 +192,32 @@ pub(crate) async fn translate_retry_command(state: &BotState, room: &Room, arg: 
         Ok(id) => id,
         Err(e) => return format!("❌ '{arg}' is not a valid event ID: {e}"),
     };
-    match reprocess_event(state, room, &event_id).await {
+    let reprocessed = reprocess_unless_translated(
+        &state.db,
+        &state.stats,
+        room.room_id().as_str(),
+        &event_id,
+        async {
+            let Some(inbound) = state.bot.started_inbound() else {
+                return Reprocessed::FetchFailed("the bot is not receiving yet".to_owned());
+            };
+            match inbound.hand_over_again(room, &event_id).await {
+                Ok(dispatch::HandedOver::Queued(Kind::Message | Kind::Edit)) => {
+                    Reprocessed::HandedOver
+                }
+                Ok(dispatch::HandedOver::Queued(kind)) => {
+                    Reprocessed::NotAMessage(format!("{kind:?}").to_lowercase())
+                }
+                Ok(dispatch::HandedOver::NotHandled) => {
+                    Reprocessed::NotAMessage("nothing I translate".to_owned())
+                }
+                Ok(dispatch::HandedOver::Undecryptable) => Reprocessed::Undecryptable,
+                Err(e) => Reprocessed::FetchFailed(e.to_string()),
+            }
+        },
+    )
+    .await;
+    match reprocessed {
         Reprocessed::AlreadyTranslated(bot_event_id) => format!(
             "✅ {event_id} was already translated as {bot_event_id}.\n\
              ✏️ Edit the original message to force a new translation."
@@ -246,7 +230,7 @@ pub(crate) async fn translate_retry_command(state: &BotState, room: &Room, arg: 
             format!("🔒 {event_id} is still not decryptable. I have no key for it.")
         }
         Reprocessed::NotAMessage(e) => format!("❌ {event_id} is not a room message: {e}"),
-        Reprocessed::Ran(_) => {
+        Reprocessed::HandedOver => {
             format!("🔁 Retried {event_id}.\n🔍 Run !translate debug {event_id} for the outcome.")
         }
     }

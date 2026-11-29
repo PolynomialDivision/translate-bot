@@ -2333,7 +2333,7 @@ async fn an_event_translated_in_the_meantime_is_skipped_as_already_translated() 
     let ran = AtomicUsize::new(0);
     let outcome = reprocess_unless_translated(&db, &stats, "!room:example.org", &event_id, async {
         ran.fetch_add(1, Ordering::SeqCst);
-        Reprocessed::Ran(CoreOutcome::Translated)
+        Reprocessed::HandedOver
     })
     .await;
     assert_eq!(

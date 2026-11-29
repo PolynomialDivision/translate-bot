@@ -35,7 +35,7 @@ use std::{
 
 use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
-    dispatch::{self, Edit, Event, InboundBuilder, Origin, Redaction, Said, Undecryptable},
+    dispatch::{self, Edit, Event, InboundBuilder, Kind, Origin, Redaction, Said, Undecryptable},
     format::Message,
     matrix_sdk,
     send::{self, SendKey},
