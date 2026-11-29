@@ -361,3 +361,127 @@ async fn a_message_the_backend_failed_is_translated_five_minutes_later_also_afte
         1
     );
 }
+
+/// The server answers `/event` for `id` with `event` (sent now unless it says).
+async fn serves_event(bench: &Bench, id: &str, event: Value) {
+    let escaped = regex_lite_escape(id.trim_start_matches('$'));
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(format!(
+            r"/rooms/[^/]+/event/(%24|\$){escaped}$"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(event))
+        .mount(bench.server.server().server())
+        .await;
+}
+
+fn regex_lite_escape(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_string()
+            } else {
+                format!("\\{c}")
+            }
+        })
+        .collect()
+}
+
+fn german(id: &str) -> Value {
+    json!({
+        "type": "m.room.message",
+        "event_id": id,
+        "room_id": ROOM,
+        "sender": ALICE,
+        "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+        "content": {"msgtype": "m.text", "body": GERMAN},
+    })
+}
+
+#[tokio::test]
+async fn translate_retry_answers_and_translates_what_was_not_translated() {
+    let bench = translate_bot().await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let translation_id = bench
+        .state
+        .db
+        .lookup_translation("$de")
+        .await
+        .unwrap()
+        .unwrap();
+    serves_event(&bench, "$missed", german("$missed")).await;
+    serves_event(
+        &bench,
+        "$tap",
+        json!({
+            "type": "m.reaction",
+            "event_id": "$tap",
+            "room_id": ROOM,
+            "sender": ALICE,
+            "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+            "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$de", "key": "👍"}},
+        }),
+    )
+    .await;
+    let mut secret: Value = undecryptable("$secret").deserialize_as().unwrap();
+    secret["room_id"] = json!(ROOM);
+    serves_event(&bench, "$secret", secret).await;
+    let admin = from(ADMIN);
+    let retry = |n: &str, arg: &str| {
+        admin
+            .text_msg(format!("!translate retry {arg}").trim_end())
+            .event_id(
+                <&mxbot_common::matrix_sdk::ruma::EventId>::try_from(
+                    format!("$retry-{n}").as_str(),
+                )
+                .unwrap(),
+            )
+            .into_raw_sync()
+    };
+    for (n, arg) in [
+        ("usage", ""),
+        ("invalid", "nope"),
+        ("done", "$de"),
+        ("missed", "$missed"),
+        ("unknown", "$nowhere"),
+        ("tap", "$tap"),
+        ("secret", "$secret"),
+    ] {
+        bench.deliver(vec![retry(n, arg)]).await;
+    }
+    let mut answers: Vec<String> = bench
+        .sent()
+        .await
+        .iter()
+        .skip(1)
+        .map(|sent| sent.body().to_owned())
+        .collect();
+    answers.sort();
+    let expected_prefixes = [
+        format!("✅ $de was already translated as {translation_id}.\n✏️ Edit the original message to force a new translation."),
+        "❌ $tap is not a room message: ".to_owned(),
+        "❌ 'nope' is not a valid event ID: ".to_owned(),
+        "❌ Could not fetch $nowhere: ".to_owned(),
+        "💡 Usage: !translate retry <event-id>".to_owned(),
+        "🔁 Retried $missed.\n🔍 Run !translate debug $missed for the outcome.".to_owned(),
+        "🔒 $secret is still not decryptable. I have no key for it.".to_owned(),
+        format!("🇬🇧 [en] {GERMAN}"),
+    ];
+    assert_eq!(answers.len(), expected_prefixes.len(), "{answers:?}");
+    for want in &expected_prefixes {
+        assert!(
+            answers.iter().any(|got| got.starts_with(want.as_str())),
+            "{want:?} not in {answers:?}"
+        );
+    }
+    // the translation of the missed message answers it
+    assert!(described(&bench.sent().await).contains(&line(
+        &format!("🇬🇧 [en] {GERMAN}"),
+        "m.thread",
+        "$missed"
+    )));
+}
