@@ -28,6 +28,8 @@ tracing = "0.1"
 whatlang = "0.16"
 
 [dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for what the bot receives.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 toml = "1"
 # Paused time for the late-retry tests.
 tokio = { version = "1", features = ["test-util"] }

@@ -3,6 +3,8 @@ mod config;
 mod db;
 mod detect;
 mod handlers;
+#[cfg(test)]
+mod inbound_tests;
 mod pipeline;
 mod protect;
 mod render;
@@ -201,6 +203,18 @@ async fn main() -> Result<()> {
     // messages merely older than process start.
     state.startup_time = SystemTime::now();
 
+    install_handlers(&state);
+
+    let stats = Arc::clone(&state.stats);
+    bot.run_with(move || {
+        stats.sync_reconnects.fetch_add(1, Ordering::Relaxed);
+    })
+    .await
+}
+
+/// Messages (admin commands and translation), undecryptable events and redactions.
+fn install_handlers(state: &BotState) {
+    let bot = state.bot.clone();
     // In-room messages: admin commands and translation. Verification requests
     // are consumed by mxbot-common's transport-independent handlers.
     bot.client.add_event_handler({
@@ -336,12 +350,6 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    let stats = Arc::clone(&state.stats);
-    bot.run_with(move || {
-        stats.sync_reconnects.fetch_add(1, Ordering::Relaxed);
-    })
-    .await
 }
 
 /// Rooms with a language the local detector does not know ask the backend's `/detect`.
