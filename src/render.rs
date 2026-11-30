@@ -312,8 +312,16 @@ pub(crate) fn make_translation_content(plain: String, html: String, silent: bool
     }
 }
 
+/// What a translation shows with `lines`, keeping its msgtype: posted, or an edit's new content
+/// ([`Ledger::edit`] makes the edit; it notifies nobody).
+pub(crate) fn translation_view(lines: &[TranslatedLine], silent: bool) -> live::View {
+    let (body, html) = build_translation_bodies(lines);
+    live::View::new(make_translation_content(body, html, silent))
+}
+
 /// An `m.replace` of the bot's translation `bot_event_id` with `lines`, keeping its msgtype;
-/// it notifies nobody.
+/// it notifies nobody: what [`translation_view`] is edited to (tests pin its JSON).
+#[cfg(test)]
 pub(crate) fn make_translation_edit(
     lines: &[TranslatedLine],
     silent: bool,

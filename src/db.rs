@@ -5,9 +5,10 @@
 //! pattern radar-bot already uses for its own `store/items.db`.
 //!
 //! Two tables:
-//! - `translations`: original event ID -> bot's translation event ID. This
-//!   is correctness-critical (edits, redactions, and duplicate-prevention
-//!   all depend on it), so writes are synchronous/awaited by the caller.
+//! - `translations`: original event ID -> bot's translation event ID, the store of the bot's
+//!   ledger ([`TRANSLATIONS`], `mxbot_common::ledger`). This is correctness-critical (edits,
+//!   redactions, and duplicate-prevention all depend on it), so writes are awaited by the
+//!   caller.
 //! - `event_outcomes`: a history of what happened to recent events, for
 //!   `!translate debug`. This is diagnostics-only, so the caller treats
 //!   failures as non-fatal and writes it best-effort/fire-and-forget.
@@ -22,6 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use mxbot_common::ledger::sqlite::Table;
 use rusqlite::{params, Connection, OptionalExtension};
 
 // `original_event_id TEXT PRIMARY KEY` gives `translations` a unique index
@@ -65,7 +67,21 @@ const TRANSLATIONS_MAX_AGE_SECS: i64 = 180 * 24 * 60 * 60;
 /// rows are a handful of short strings each, so even this is a few MB.
 /// Age-based pruning above is expected to keep the table far below this in
 /// practice; this only bites if it doesn't.
-const TRANSLATIONS_ROW_CAP: i64 = 100_000;
+const TRANSLATIONS_ROW_CAP: usize = 100_000;
+
+/// `translations` as the ledger's table: one translation per original, pruned when one is
+/// recorded.
+pub(crate) const TRANSLATIONS: Table = Table::new(
+    "translations",
+    "original_event_id",
+    "room_id",
+    "bot_event_id",
+    "created_at",
+)
+.keep(std::time::Duration::from_secs(
+    TRANSLATIONS_MAX_AGE_SECS as u64,
+))
+.max_rows(TRANSLATIONS_ROW_CAP);
 
 /// Diagnostics only (see module docs), so a flat row cap is fine. Nothing
 /// here is expected to be looked up long after the fact.
@@ -127,79 +143,9 @@ impl Db {
         Ok(Db(Arc::new(Mutex::new(conn))))
     }
 
-    /// Records (or updates, if retried) that `original_event_id` was
-    /// translated into `bot_event_id`. Prunes rows older than
-    /// `TRANSLATIONS_MAX_AGE_SECS`, then (only if that somehow wasn't
-    /// enough) the oldest rows beyond `TRANSLATIONS_ROW_CAP`.
-    pub async fn record_translation(
-        &self,
-        original_event_id: &str,
-        bot_event_id: &str,
-        room_id: &str,
-    ) -> Result<()> {
-        let db = self.0.clone();
-        let original_event_id = original_event_id.to_owned();
-        let bot_event_id = bot_event_id.to_owned();
-        let room_id = room_id.to_owned();
-        let now = now_secs();
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO translations (original_event_id, bot_event_id, room_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(original_event_id) DO UPDATE SET bot_event_id = excluded.bot_event_id",
-                params![original_event_id, bot_event_id, room_id, now],
-            )?;
-            conn.execute(
-                "DELETE FROM translations WHERE created_at < ?1",
-                params![now - TRANSLATIONS_MAX_AGE_SECS],
-            )?;
-            conn.execute(
-                "DELETE FROM translations WHERE original_event_id NOT IN (
-                    SELECT original_event_id FROM translations ORDER BY created_at DESC LIMIT ?1
-                 )",
-                params![TRANSLATIONS_ROW_CAP],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("record_translation task panicked")?
-    }
-
-    /// Looks up the bot's translation event ID for `original_event_id`, if any.
-    pub async fn lookup_translation(&self, original_event_id: &str) -> Result<Option<String>> {
-        let db = self.0.clone();
-        let original_event_id = original_event_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock().unwrap();
-            conn.query_row(
-                "SELECT bot_event_id FROM translations WHERE original_event_id = ?1",
-                params![original_event_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(anyhow::Error::from)
-        })
-        .await
-        .context("lookup_translation task panicked")?
-    }
-
-    /// Removes the record for `original_event_id` (called after redacting
-    /// the bot's translation, so a later redaction of the same event is a
-    /// no-op rather than a repeat redact attempt).
-    pub async fn remove_translation(&self, original_event_id: &str) -> Result<()> {
-        let db = self.0.clone();
-        let original_event_id = original_event_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "DELETE FROM translations WHERE original_event_id = ?1",
-                params![original_event_id],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("remove_translation task panicked")?
+    /// The connection, shared with the ledger ([`TRANSLATIONS`]).
+    pub fn shared(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.0)
     }
 
     /// Best-effort append to the event-outcome history. Prunes rows beyond
@@ -304,54 +250,73 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn translation_round_trip() {
-        let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.lookup_translation("$a:example.org").await.unwrap(), None);
+    fn ledger(db: &Db) -> mxbot_common::ledger::Ledger<mxbot_common::ledger::sqlite::SqliteStore> {
+        mxbot_common::ledger::Ledger::new(
+            "translate",
+            mxbot_common::ledger::sqlite::SqliteStore::new(db.shared(), TRANSLATIONS),
+        )
+    }
 
-        db.record_translation("$a:example.org", "$bot1:example.org", "!room:example.org")
-            .await
-            .unwrap();
-        assert_eq!(
-            db.lookup_translation("$a:example.org").await.unwrap(),
-            Some("$bot1:example.org".to_owned())
-        );
-
-        // Re-recording (e.g. a retry) updates in place rather than erroring.
-        db.record_translation("$a:example.org", "$bot2:example.org", "!room:example.org")
-            .await
-            .unwrap();
-        assert_eq!(
-            db.lookup_translation("$a:example.org").await.unwrap(),
-            Some("$bot2:example.org".to_owned())
-        );
-
-        db.remove_translation("$a:example.org").await.unwrap();
-        assert_eq!(db.lookup_translation("$a:example.org").await.unwrap(), None);
+    fn eid(id: &str) -> mxbot_common::matrix_sdk::ruma::OwnedEventId {
+        id.try_into().unwrap()
     }
 
     #[tokio::test]
-    async fn translations_retention_prunes_oldest() {
+    async fn translations_are_the_ledgers_table_and_old_ones_are_pruned() {
         let db = Db::open_in_memory().unwrap();
-        // Exceed the retention cap directly to keep the test fast. The
-        // production cap (10k) would make this test slow.
-        for i in 0..5 {
-            db.record_translation(
-                &format!("$ev{i}:example.org"),
-                &format!("$bot{i}:example.org"),
-                "!room:example.org",
-            )
+        let ledger = ledger(&db);
+        let room =
+            <&mxbot_common::matrix_sdk::ruma::RoomId>::try_from("!room:example.org").unwrap();
+        assert!(ledger.entries("$a:example.org").await.unwrap().is_empty());
+        ledger
+            .record("$a:example.org", room, "", eid("$bot1:example.org"))
             .await
             .unwrap();
-        }
-        // All 5 are well under the real cap, so all should still be present.
-        for i in 0..5 {
-            assert!(db
-                .lookup_translation(&format!("$ev{i}:example.org"))
-                .await
-                .unwrap()
-                .is_some());
-        }
+        // re-recording (e.g. a retry) updates in place rather than erroring
+        ledger
+            .record("$a:example.org", room, "", eid("$bot2:example.org"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger.event("$a:example.org", "", room).await.unwrap(),
+            Some(eid("$bot2:example.org"))
+        );
+        // in the table as the image before the ledger wrote it
+        let row: (String, String) = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT bot_event_id, room_id FROM translations WHERE original_event_id = '$a:example.org'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "$bot2:example.org".to_owned(),
+                "!room:example.org".to_owned()
+            )
+        );
+
+        // backdated past the age limit: gone with the next record, a recent one stays
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "UPDATE translations SET created_at = ?1",
+                params![now_secs() - TRANSLATIONS_MAX_AGE_SECS - 1],
+            )
+            .unwrap();
+        ledger
+            .record("$new:example.org", room, "", eid("$bot3:example.org"))
+            .await
+            .unwrap();
+        assert!(ledger.entries("$a:example.org").await.unwrap().is_empty());
+        assert_eq!(ledger.entries("$new:example.org").await.unwrap().len(), 1);
+
+        ledger.forget("$new:example.org").await.unwrap();
+        assert!(ledger.entries("$new:example.org").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -383,38 +348,6 @@ mod tests {
         let found = db.find_outcome("$ev:example.org").await.unwrap().unwrap();
         assert_eq!(found.decision, "translate");
         assert_eq!(found.reason, None);
-    }
-
-    #[tokio::test]
-    async fn translations_age_retention_prunes_old_rows_not_recent_ones() {
-        let db = Db::open_in_memory().unwrap();
-        db.record_translation("$old:example.org", "$bot1:example.org", "!room:example.org")
-            .await
-            .unwrap();
-        {
-            // Backdate directly: recording with `now_secs()` would never
-            // itself be old enough to trigger age-based pruning.
-            let conn = db.0.lock().unwrap();
-            conn.execute(
-                "UPDATE translations SET created_at = ?1 WHERE original_event_id = '$old:example.org'",
-                params![now_secs() - TRANSLATIONS_MAX_AGE_SECS - 1],
-            )
-            .unwrap();
-        }
-
-        // Any subsequent write runs the prune pass.
-        db.record_translation("$new:example.org", "$bot2:example.org", "!room:example.org")
-            .await
-            .unwrap();
-
-        assert_eq!(
-            db.lookup_translation("$old:example.org").await.unwrap(),
-            None
-        );
-        assert_eq!(
-            db.lookup_translation("$new:example.org").await.unwrap(),
-            Some("$bot2:example.org".to_owned())
-        );
     }
 
     #[test]

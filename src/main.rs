@@ -41,7 +41,10 @@ use mxbot_common::{
         Undecryptable,
     },
     format::Message,
+    ledger::{sqlite::SqliteStore, Ledger},
+    live::{self, Given, Live},
     matrix_sdk,
+    outbox::memory::MemoryStore,
     send::{self, SendKey},
     Bot,
 };
@@ -56,7 +59,7 @@ use matrix_sdk::{
             FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
             RoomMessageEventContentWithoutRelation,
         },
-        OwnedEventId, UserId,
+        OwnedEventId, RoomId, UserId,
     },
     Room,
 };
@@ -67,6 +70,17 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{debug, error, info, warn};
+
+/// The translations of the bot's messages, in its database ([`db::TRANSLATIONS`]).
+type Translations = Ledger<SqliteStore>;
+
+/// The edits of translations ([`Ledger::edit`]).
+type Edits = Live<Given, MemoryStore>;
+
+/// The bot's ledger of translations over `db`.
+fn translations(db: &Db) -> Translations {
+    Ledger::new("translate", SqliteStore::new(db.shared(), db::TRANSLATIONS))
+}
 
 #[derive(Clone)]
 struct BotState {
@@ -81,10 +95,11 @@ struct BotState {
     // Caps translation requests to ltengine (the /detect fallback is not limited).
     lt_requests: Arc<Semaphore>,
     stats: Arc<Stats>,
-    // Durable dedup (original event_id -> bot's translation event_id) and
-    // best-effort event-outcome history: survives process restarts.
-    // See db.rs. Cheap to clone (Arc<Mutex<Connection>> internally).
-    db: Db,
+    // Which message became which translation (`translations` in the database): edits,
+    // redactions and duplicate-prevention go by it.
+    ledger: Translations,
+    // Edits of translations when their original is edited.
+    edits: Edits,
     // Each sender's last reliably detected language per room, for short messages.
     sender_languages: SenderLanguages,
 }
@@ -134,8 +149,10 @@ async fn main() -> Result<()> {
         bot: bot.clone(),
         inflight: Arc::new(Semaphore::new(8)),
         lt_requests: Arc::new(Semaphore::new(backend_concurrency)),
+        // the event-outcome history (`!translate debug`) is in `db` too
         stats: Arc::new(Stats::new(db.clone())),
-        db,
+        ledger: translations(&db),
+        edits: Live::given("translation edits", bot.client.clone()),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     warn_about_backend_detection(&state.translation, &state.room_translations);
@@ -227,7 +244,7 @@ fn inbound(state: &BotState) -> InboundBuilder {
                     return;
                 };
                 let _permit = Arc::clone(&state.inflight).acquire_owned().await;
-                handle_redaction(state, event.room, redacted_id).await;
+                handle_redaction(state, event.room.room_id(), redacted_id).await;
             }
         })
         .on_undecryptable(move |event: Event, _: Undecryptable| {

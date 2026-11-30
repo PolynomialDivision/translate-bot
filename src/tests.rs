@@ -2208,15 +2208,23 @@ async fn an_event_translated_in_the_meantime_is_skipped_as_already_translated() 
     let db = Db::open_in_memory().unwrap();
     let stats = Stats::new(db.clone());
     let event_id = eid("$ev:example.org");
-    db.record_translation(event_id.as_str(), "$bot:example.org", "!room:example.org")
+    let ledger = translations(&db);
+    ledger
+        .record(
+            event_id.as_str(),
+            "!room:example.org".try_into().unwrap(),
+            "",
+            eid("$bot:example.org"),
+        )
         .await
         .unwrap();
     let ran = AtomicUsize::new(0);
-    let outcome = reprocess_unless_translated(&db, &stats, "!room:example.org", &event_id, async {
-        ran.fetch_add(1, Ordering::SeqCst);
-        Reprocessed::HandedOver
-    })
-    .await;
+    let outcome =
+        reprocess_unless_translated(&ledger, &stats, "!room:example.org", &event_id, async {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Reprocessed::HandedOver
+        })
+        .await;
     assert_eq!(
         outcome,
         Reprocessed::AlreadyTranslated("$bot:example.org".to_owned())

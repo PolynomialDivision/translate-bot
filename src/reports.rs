@@ -156,13 +156,13 @@ pub(crate) enum Reprocessed {
 /// Runs `run` unless `event_id` already has a translation: the dedup lookup keeps a retry by
 /// hand from ever producing a second translation.
 pub(crate) async fn reprocess_unless_translated(
-    db: &Db,
+    ledger: &Translations,
     stats: &Stats,
     room_id: &str,
     event_id: &OwnedEventId,
     run: impl Future<Output = Reprocessed>,
 ) -> Reprocessed {
-    match db.lookup_translation(event_id.as_str()).await {
+    match translation_of(ledger, event_id).await {
         Ok(Some(bot_event_id)) => {
             record_skip(
                 stats,
@@ -173,7 +173,7 @@ pub(crate) async fn reprocess_unless_translated(
                 "n/a",
                 SkipReason::AlreadyTranslated,
             );
-            Reprocessed::AlreadyTranslated(bot_event_id)
+            Reprocessed::AlreadyTranslated(bot_event_id.to_string())
         }
         Ok(None) => run.await,
         Err(e) => Reprocessed::CheckFailed(e.to_string()),
@@ -193,7 +193,7 @@ pub(crate) async fn translate_retry_command(state: &BotState, room: &Room, arg: 
         Err(e) => return format!("❌ '{arg}' is not a valid event ID: {e}"),
     };
     let reprocessed = reprocess_unless_translated(
-        &state.db,
+        &state.ledger,
         &state.stats,
         room.room_id().as_str(),
         &event_id,

@@ -198,7 +198,7 @@ impl Stats {
 }
 
 /// Durably records that `original_event_id` was translated into
-/// `bot_event_id`, so a later edit or redaction (even after a restart)
+/// `bot_event_id` (the ledger), so a later edit or redaction (even after a restart)
 /// can find and update/remove the bot's translation. Awaited synchronously
 /// (not fire-and-forget): this is the correctness-critical dedup path, so
 /// the write must complete before the caller considers the event handled.
@@ -208,11 +208,16 @@ pub(crate) async fn record_translation(
     bot_event_id: &OwnedEventId,
     room_id: &str,
 ) {
-    if let Err(e) = state
-        .db
-        .record_translation(original_event_id.as_str(), bot_event_id.as_str(), room_id)
-        .await
-    {
+    let recorded = match <&matrix_sdk::ruma::RoomId>::try_from(room_id) {
+        Ok(room) => {
+            state
+                .ledger
+                .record(original_event_id.as_str(), room, "", bot_event_id.clone())
+                .await
+        }
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = recorded {
         warn!("Failed to persist translation for {original_event_id}: {e}");
     }
 }

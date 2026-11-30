@@ -96,10 +96,11 @@ async fn translate_bot_on(db: Db, clock: impl Fn() -> SystemTime + Send + Sync +
         translation,
         room_translations: HashMap::new(),
         http: reqwest::Client::new(),
+        edits: Live::given("translation edits", bot.client.clone()),
         bot,
         inflight: Arc::new(Semaphore::new(8)),
         stats: Arc::new(Stats::new(db.clone())),
-        db,
+        ledger: translations(&db),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let inbound = inbound(&state).clock(clock).start().await.unwrap();
@@ -128,6 +129,15 @@ impl Bench {
 
     async fn sent(&self) -> Vec<Sent> {
         self.server.sent().await
+    }
+
+    /// The bot's translation of `original`, as its ledger has it.
+    async fn translation_of(&self, original: &str) -> String {
+        translation_of(&self.state.ledger, &original.try_into().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_string()
     }
 }
 
@@ -212,13 +222,7 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
             .any(|(first, _, _)| first.starts_with("🌍 translate-bot v")),
         "{sent:?}"
     );
-    let translation_id = bench
-        .state
-        .db
-        .lookup_translation("$de")
-        .await
-        .unwrap()
-        .unwrap();
+    let translation_id = bench.translation_of("$de").await;
 
     // the same event once more is no second translation
     bench.deliver(vec![original]).await;
@@ -284,13 +288,7 @@ async fn an_edit_and_a_redaction_that_come_with_their_original_find_its_translat
                 .into_raw_sync(),
         ])
         .await;
-    let first = bench
-        .state
-        .db
-        .lookup_translation("$de")
-        .await
-        .unwrap()
-        .unwrap();
+    let first = bench.translation_of("$de").await;
     // the third send (the server numbers them): the second message's translation
     let other = "$sent-3";
     let sent = described(&bench.sent().await);
@@ -344,13 +342,7 @@ async fn a_redaction_that_names_its_target_only_in_the_content_takes_the_transla
             .event_id(event_id!("$de"))
             .into_raw_sync()])
         .await;
-    let translation_id = bench
-        .state
-        .db
-        .lookup_translation("$de")
-        .await
-        .unwrap()
-        .unwrap();
+    let translation_id = bench.translation_of("$de").await;
     // room version 11 and later: `redacts` in the content, none at the top
     let redaction = Raw::new(&json!({
         "type": "m.room.redaction",
@@ -460,13 +452,7 @@ async fn translate_retry_answers_and_translates_what_was_not_translated() {
             .event_id(event_id!("$de"))
             .into_raw_sync()])
         .await;
-    let translation_id = bench
-        .state
-        .db
-        .lookup_translation("$de")
-        .await
-        .unwrap()
-        .unwrap();
+    let translation_id = bench.translation_of("$de").await;
     serves_event(&bench, "$missed", german("$missed")).await;
     serves_event(
         &bench,
@@ -813,4 +799,77 @@ async fn a_translation_from_before_the_update_is_edited_and_taken_back() {
     assert_eq!(sent[1].content["m.new_content"]["m.mentions"], json!({}));
     assert_eq!(sent[1].content["msgtype"], "m.text");
     let _ = std::fs::remove_dir_all(&store);
+}
+
+#[tokio::test]
+async fn an_edit_that_leaves_the_translation_as_it_is_edits_nothing() {
+    let bench = translate_bot().await;
+    let alice = from(ALICE);
+    bench
+        .deliver(vec![alice
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let translation = bench.translation_of("$de").await;
+    let edit = |id: &str| {
+        alice
+            .text_msg(format!("* {GERMAN_EDITED}"))
+            .edit(
+                event_id!("$de"),
+                RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+            )
+            .event_id(<&mxbot_common::matrix_sdk::ruma::EventId>::try_from(id).unwrap())
+            .into_raw_sync()
+    };
+    // the same new text twice: the translation is edited once
+    bench.deliver(vec![edit("$edit")]).await;
+    bench.deliver(vec![edit("$edit-again")]).await;
+    assert_eq!(
+        described(&bench.sent().await)[1..],
+        [line(
+            &format!("* 🇬🇧 [en] {GERMAN_EDITED}"),
+            "m.replace",
+            &translation
+        )]
+    );
+}
+
+#[tokio::test]
+async fn an_edit_or_a_redaction_in_another_room_leaves_the_translation_alone() {
+    const OTHER: &str = "!other:example.org";
+    let bench = translate_bot().await;
+    bench.server.join(&bench.state.bot, room(OTHER)).await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let elsewhere = events(room(OTHER), &UserId::parse(ALICE).unwrap());
+    deliver(
+        bench.server.server(),
+        &bench.state.bot.client,
+        &bench.inbound,
+        room(OTHER),
+        vec![
+            elsewhere
+                .text_msg(format!("* {GERMAN_EDITED}"))
+                .edit(
+                    event_id!("$de"),
+                    RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+                )
+                .event_id(event_id!("$edit-elsewhere"))
+                .into_raw_sync(),
+            elsewhere
+                .redaction(event_id!("$de"))
+                .event_id(event_id!("$gone-elsewhere"))
+                .into_raw_sync(),
+        ],
+    )
+    .await;
+    let sent = bench.sent().await;
+    // the translation only, nothing in either room after it
+    assert_eq!(sent.len(), 1, "{:?}", described(&sent));
+    assert_eq!(bench.translation_of("$de").await, "$sent-1");
 }

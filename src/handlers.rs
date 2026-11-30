@@ -177,6 +177,14 @@ pub(crate) async fn handle_message_core(
         return CoreOutcome::Skipped;
     }
 
+    // One handling of a message and its edits at a time (the room's lane orders them already;
+    // this also holds a retry by hand to its turn).
+    let source = match &event.content.relates_to {
+        Some(Relation::Replacement(replacement)) => replacement.event_id.clone(),
+        _ => event.event_id.clone(),
+    };
+    let _hold = state.ledger.hold(source.as_str()).await;
+
     // Edits arrive as m.replace: route them to handle_edit and stop.
     // Must be checked BEFORE the msgtype guard: the top-level body of an edit
     // is only a fallback ("* new text") for old clients and must NOT be translated.
@@ -193,7 +201,7 @@ pub(crate) async fn handle_message_core(
     // translation and the SDK's since-token being persisted, or `!translate
     // retry` racing a live delivery of the same event) from ever producing
     // a second translation of the same message.
-    match state.db.lookup_translation(event.event_id.as_str()).await {
+    match translation_of(&state.ledger, &event.event_id).await {
         Ok(Some(existing)) => {
             info!(
                 "{} was already translated as {existing}: skipping duplicate delivery",
@@ -302,7 +310,10 @@ pub(crate) async fn handle_message_core(
     );
     let message = with_answer(message, answer);
 
-    let send_result = send::post(&room, &message, &SendKey::fresh()).await;
+    // the same transaction for the same message: sent again (a restart before it was recorded),
+    // the homeserver answers with the translation it has
+    let key = state.ledger.send_key(event.event_id.as_str(), "");
+    let send_result = send::post(&room, &message, &key).await;
     record_translated(
         &state.stats,
         &event.event_id,
@@ -331,11 +342,25 @@ pub(crate) fn line_targets(lines: &[TranslatedLine]) -> Vec<String> {
     lines.iter().map(|line| line.target.clone()).collect()
 }
 
+/// The bot's translation of `original`, as the ledger has it.
+pub(crate) async fn translation_of(
+    ledger: &Translations,
+    original: &OwnedEventId,
+) -> Result<Option<OwnedEventId>> {
+    Ok(ledger
+        .entries(original.as_str())
+        .await?
+        .into_iter()
+        .next()
+        .map(|entry| entry.event))
+}
+
 /// Called when a redaction event is received. If `redacted_id` is an original
 /// message the bot translated, redacts the bot's translation too.
-pub(crate) async fn handle_redaction(state: BotState, room: Room, redacted_id: OwnedEventId) {
+pub(crate) async fn handle_redaction(state: BotState, room: &RoomId, redacted_id: OwnedEventId) {
+    let _hold = state.ledger.hold(redacted_id.as_str()).await;
     // an original of this room is handled before its redaction (the room's lane)
-    let bot_event_id = match state.db.lookup_translation(redacted_id.as_str()).await {
+    let bot_event_id = match translation_of(&state.ledger, &redacted_id).await {
         Ok(id) => id,
         Err(e) => {
             warn!("Failed to look up translation for redacted {redacted_id}: {e}");
@@ -346,39 +371,36 @@ pub(crate) async fn handle_redaction(state: BotState, room: Room, redacted_id: O
     let Some(bot_event_id) = bot_event_id else {
         return;
     };
-    let Ok(bot_event_id) = matrix_sdk::ruma::EventId::parse(&bot_event_id) else {
-        warn!("Stored bot_event_id '{bot_event_id}' for {redacted_id} is not a valid event ID");
-        return;
-    };
 
     info!(
         "Original message {redacted_id} was redacted: \
          redacting bot translation {bot_event_id}"
     );
-    redact_translation(&state, &room, &redacted_id, &bot_event_id).await;
+    redact_translation(&state, room, &redacted_id).await;
 }
 
-/// Redacts the bot's translation of `original_event_id` and removes the now-stale mapping (so a
-/// later redaction of the same event, e.g. a federation replay, is a no-op rather than a repeat
-/// redact attempt).
+/// Redacts the bot's translation of `original_event_id` in `room` (the original's: a redaction
+/// or an edit elsewhere names no translation of it) and forgets it (so a later redaction of the
+/// same event, e.g. a federation replay, is a no-op rather than a repeat redact attempt); one
+/// that could not be redacted is kept.
 pub(crate) async fn redact_translation(
     state: &BotState,
-    room: &Room,
+    room: &RoomId,
     original_event_id: &OwnedEventId,
-    bot_event_id: &OwnedEventId,
 ) {
-    // one transaction ID per translation: a repeat is the same redaction
-    let key = SendKey::new("translate:redact", bot_event_id);
-    if let Err(e) = send::redact(room, bot_event_id, None, &key).await {
-        warn!("Failed to redact translation {bot_event_id}: {e}");
-        return;
-    }
-    if let Err(e) = state
-        .db
-        .remove_translation(original_event_id.as_str())
+    match state
+        .ledger
+        .redact(
+            &state.bot.client,
+            original_event_id.as_str(),
+            None,
+            |entry| entry.room == room,
+        )
         .await
     {
-        warn!("Failed to remove translation record for {original_event_id}: {e}");
+        Ok(true) => {}
+        Ok(false) => warn!("Failed to redact the translation of {original_event_id}"),
+        Err(e) => warn!("Failed to forget the translation of {original_event_id}: {e}"),
     }
 }
 
@@ -422,18 +444,13 @@ pub(crate) async fn handle_edit(
 
     // Look up whether we have a translation for this event: its original, in the same room,
     // was handled before (the room's lane).
-    let bot_event_id = match state
-        .db
-        .lookup_translation(original_event_id.as_str())
-        .await
-    {
+    let bot_event_id = match translation_of(&state.ledger, &original_event_id).await {
         Ok(id) => id,
         Err(e) => {
             warn!("Failed to look up translation for edit of {original_event_id}: {e}");
             return CoreOutcome::Skipped;
         }
     };
-    let bot_event_id = bot_event_id.and_then(|id| matrix_sdk::ruma::EventId::parse(id).ok());
 
     let skip = |reason| {
         record_skip(
@@ -469,7 +486,7 @@ pub(crate) async fn handle_edit(
                      redacting translation {bot_event_id}",
                     reason.as_str()
                 );
-                redact_translation(&state, &room, &original_event_id, &bot_event_id).await;
+                redact_translation(&state, room.room_id(), &original_event_id).await;
             }
             return outcome;
         }
@@ -478,13 +495,17 @@ pub(crate) async fn handle_edit(
         Err(NotTranslated::Failed(_)) => return CoreOutcome::Failed { retry_later: false },
     };
 
-    let edit_content = make_translation_edit(
-        &result.lines,
-        translation.silent_messages,
-        bot_event_id.clone(),
-    );
+    let view = translation_view(&result.lines, translation.silent_messages);
     info!("Editing bot translation {bot_event_id} for edit of {original_event_id}");
-    let send_result = send::post(&room, &edit_content, &SendKey::fresh()).await;
+    // through live: in order, and not to the text the translation shows already
+    let edited = state
+        .ledger
+        .edit(&state.edits, original_event_id.as_str(), |entry| {
+            (entry.room == room.room_id()).then(|| view.clone())
+        })
+        .await;
+    let out = matches!(&edited, Ok(edited)
+        if !edited.is_empty() && edited.iter().all(|(_, e)| *e == live::Edited::Out));
     record_translated(
         &state.stats,
         &original_event_id,
@@ -494,13 +515,17 @@ pub(crate) async fn handle_edit(
         "edit",
         &result.lang,
         &line_targets(&result.lines),
-        send_result.is_ok(),
+        out,
         started.elapsed(),
     );
-    match send_result {
-        Ok(_) => CoreOutcome::Translated,
+    match edited {
+        Ok(_) if out => CoreOutcome::Translated,
+        Ok(edited) => {
+            error!("Failed to send translation edit: {edited:?}");
+            CoreOutcome::Failed { retry_later: false }
+        }
         Err(e) => {
-            error!("Failed to send translation edit: {e}");
+            error!("Failed to send translation edit: {e:#}");
             CoreOutcome::Failed { retry_later: false }
         }
     }
