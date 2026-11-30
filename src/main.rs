@@ -11,6 +11,8 @@ mod render;
 mod reports;
 mod stats;
 #[cfg(test)]
+mod stored_db_tests;
+#[cfg(test)]
 mod tests;
 
 use backend::*;
