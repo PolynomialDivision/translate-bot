@@ -252,6 +252,56 @@ async fn what_is_translated_edited_and_taken_back_and_what_not() {
     );
 }
 
+#[tokio::test]
+async fn an_edit_and_a_redaction_that_come_with_their_original_find_its_translation() {
+    let bench = translate_bot().await;
+    let alice = from(ALICE);
+    let second = "Morgen früh fahre ich mit dem Fahrrad zum Markt und kaufe frisches Gemüse ein.";
+    bench
+        .deliver(vec![
+            alice
+                .text_msg(GERMAN)
+                .event_id(event_id!("$de"))
+                .into_raw_sync(),
+            alice
+                .text_msg(format!("* {GERMAN_EDITED}"))
+                .edit(
+                    event_id!("$de"),
+                    RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+                )
+                .event_id(event_id!("$edit"))
+                .into_raw_sync(),
+            alice
+                .text_msg(second)
+                .event_id(event_id!("$second"))
+                .into_raw_sync(),
+            alice
+                .redaction(event_id!("$second"))
+                .event_id(event_id!("$gone"))
+                .into_raw_sync(),
+        ])
+        .await;
+    let first = bench
+        .state
+        .db
+        .lookup_translation("$de")
+        .await
+        .unwrap()
+        .unwrap();
+    // the third send (the server numbers them): the second message's translation
+    let other = "$sent-3";
+    let sent = described(&bench.sent().await);
+    assert_eq!(
+        sent,
+        [
+            line(&format!("🇬🇧 [en] {GERMAN}"), "m.thread", "$de"),
+            line(&format!("* 🇬🇧 [en] {GERMAN_EDITED}"), "m.replace", &first),
+            line(&format!("🇬🇧 [en] {second}"), "m.thread", "$second"),
+            line("redact", "-", other),
+        ]
+    );
+}
+
 /// A message encrypted with a room key the bot never got.
 fn undecryptable(event_id: &str) -> Raw<AnySyncTimelineEvent> {
     Raw::new(&json!({
