@@ -2,87 +2,6 @@
 
 use super::*;
 
-/// How long an edit or redaction will wait for a same-event translation that
-/// is still in flight (detection + translation + Matrix send can take a few
-/// seconds, longer under retries) before giving up and treating the event as
-/// having no mapping.
-pub(crate) const PENDING_TRANSLATION_WAIT: Duration = Duration::from_secs(30);
-
-/// RAII marker that `event_id`'s translate-and-persist pipeline is running.
-/// A same-event edit or redaction that arrives before this finishes (a real
-/// race, since edits/redactions can land within milliseconds of the original)
-/// can wait on it via [`lookup_translation_awaiting_pending`] instead of
-/// concluding there is no translation to update/delete. Dropped on every
-/// exit path (success, skip, or early return) and wakes at most one waiter
-/// via `Notify::notify_one`, which stores its permit if nobody is waiting
-/// yet, so the wake can never be lost regardless of interleaving.
-pub(crate) type PendingMap = Arc<std::sync::Mutex<HashMap<String, Arc<Notify>>>>;
-
-pub(crate) struct PendingGuard {
-    pub(crate) pending: PendingMap,
-    pub(crate) key: String,
-}
-
-impl Drop for PendingGuard {
-    fn drop(&mut self) {
-        let notify = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-        if let Some(notify) = notify {
-            notify.notify_one();
-        }
-    }
-}
-
-pub(crate) fn mark_pending(pending: &PendingMap, event_id: &OwnedEventId) -> PendingGuard {
-    let key = event_id.as_str().to_owned();
-    pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone(), Arc::new(Notify::new()));
-    PendingGuard {
-        pending: pending.clone(),
-        key,
-    }
-}
-
-/// Looks up the bot's translation for `original_event_id`, waiting briefly
-/// for an in-flight translation of the same event to finish first if one is
-/// running. Without this, an edit or redaction that races ahead of the
-/// original message's own translate-and-persist pipeline (both are dispatched
-/// as independent concurrent tasks) would find no row yet and wrongly
-/// conclude there is nothing to update/delete.
-pub(crate) async fn lookup_translation_awaiting_pending(
-    db: &Db,
-    pending: &PendingMap,
-    original_event_id: &str,
-) -> Result<Option<String>> {
-    // Snapshot the in-flight handle (if any) *before* re-checking the DB, so
-    // a task that finishes between our first check and this one can't race
-    // us out of seeing its notification: notify_one() stores its permit if
-    // it fires before anyone is waiting yet.
-    let notify = pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(original_event_id)
-        .cloned();
-
-    if let Some(found) = db.lookup_translation(original_event_id).await? {
-        return Ok(Some(found));
-    }
-    let Some(notify) = notify else {
-        return Ok(None);
-    };
-    info!(
-        "Edit/redaction for {original_event_id} arrived while its translation was still in \
-         flight: waiting up to {PENDING_TRANSLATION_WAIT:?}"
-    );
-    let _ = timeout(PENDING_TRANSLATION_WAIT, notify.notified()).await;
-    db.lookup_translation(original_event_id).await
-}
-
 /// How handling one event ended, for the retries after a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoreOutcome {
@@ -298,12 +217,6 @@ pub(crate) async fn handle_message_core(
         ),
     }
 
-    // From here on this event might end up translated: mark it "pending" so
-    // a same-event edit/redaction that races in before we're done (or before
-    // we decide to skip) waits for us instead of concluding there's no
-    // mapping. Held for the rest of this function, across every await below.
-    let _pending_guard = mark_pending(&state.pending_translations, &event.event_id);
-
     // Admin command family ([`COMMANDS`]): !translate status | stats | debug <event-id> |
     // retry <event-id> | version
     if let Some(call) = call {
@@ -421,13 +334,8 @@ pub(crate) fn line_targets(lines: &[TranslatedLine]) -> Vec<String> {
 /// Called when a redaction event is received. If `redacted_id` is an original
 /// message the bot translated, redacts the bot's translation too.
 pub(crate) async fn handle_redaction(state: BotState, room: Room, redacted_id: OwnedEventId) {
-    let bot_event_id = match lookup_translation_awaiting_pending(
-        &state.db,
-        &state.pending_translations,
-        redacted_id.as_str(),
-    )
-    .await
-    {
+    // an original of this room is handled before its redaction (the room's lane)
+    let bot_event_id = match state.db.lookup_translation(redacted_id.as_str()).await {
         Ok(id) => id,
         Err(e) => {
             warn!("Failed to look up translation for redacted {redacted_id}: {e}");
@@ -512,15 +420,12 @@ pub(crate) async fn handle_edit(
     let room_id = room.room_id().as_str().to_owned();
     let msgtype_label = new_content.msgtype.msgtype();
 
-    // Look up whether we have a translation for this event: waiting briefly
-    // if the original message's own translation is still in flight (see
-    // `lookup_translation_awaiting_pending`).
-    let bot_event_id = match lookup_translation_awaiting_pending(
-        &state.db,
-        &state.pending_translations,
-        original_event_id.as_str(),
-    )
-    .await
+    // Look up whether we have a translation for this event: its original, in the same room,
+    // was handled before (the room's lane).
+    let bot_event_id = match state
+        .db
+        .lookup_translation(original_event_id.as_str())
+        .await
     {
         Ok(id) => id,
         Err(e) => {

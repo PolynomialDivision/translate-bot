@@ -96,7 +96,6 @@ async fn translate_bot_started(clock: impl Fn() -> SystemTime + Send + Sync + 's
         inflight: Arc::new(Semaphore::new(8)),
         stats: Arc::new(Stats::new(db.clone())),
         db,
-        pending_translations: Arc::new(std::sync::Mutex::new(HashMap::new())),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let inbound = inbound(&state).clock(clock).start().await.unwrap();

@@ -63,7 +63,7 @@ use matrix_sdk::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
-    sync::{Mutex, Notify, Semaphore},
+    sync::{Mutex, Semaphore},
     time::{sleep, timeout},
 };
 use tracing::{debug, error, info, warn};
@@ -85,12 +85,6 @@ struct BotState {
     // best-effort event-outcome history: survives process restarts.
     // See db.rs. Cheap to clone (Arc<Mutex<Connection>> internally).
     db: Db,
-    // Marks original event IDs whose translate-and-persist pipeline is
-    // currently running, so a same-event edit/redaction that races in before
-    // `db` has the row can wait for it instead of concluding there's nothing
-    // to update/delete. std Mutex: only ever held for a map lookup/insert,
-    // never across an await.
-    pending_translations: PendingMap,
     // Each sender's last reliably detected language per room, for short messages.
     sender_languages: SenderLanguages,
 }
@@ -142,7 +136,6 @@ async fn main() -> Result<()> {
         lt_requests: Arc::new(Semaphore::new(backend_concurrency)),
         stats: Arc::new(Stats::new(db.clone())),
         db,
-        pending_translations: Arc::new(std::sync::Mutex::new(HashMap::new())),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     warn_about_backend_detection(&state.translation, &state.room_translations);
@@ -226,8 +219,7 @@ fn inbound(state: &BotState) -> InboundBuilder {
         .on_message(move |event: Event, _: Said| handle_message(messages.clone(), event))
         .on_edit(move |event: Event, _: Edit| handle_message(edits.clone(), event))
         .on_redaction(move |event: Event, redaction: Redaction| {
-            // Redactions take an inflight slot like messages: `handle_redaction` can wait up to
-            // `PENDING_TRANSLATION_WAIT` for a same-event translation still in flight.
+            // Redactions take an inflight slot like messages.
             let state = redactions.clone();
             async move {
                 let Some(redacted_id) = redaction.target else {
