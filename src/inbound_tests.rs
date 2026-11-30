@@ -567,3 +567,109 @@ async fn what_came_while_the_bot_was_away_is_translated_once_within_the_window()
         ]
     );
 }
+
+/// What each spelling of a `!translate` command gets (the first line of each message the bot
+/// sends), from a resident and from an admin, through the pipeline.
+#[tokio::test]
+async fn every_command_and_its_misspellings_get_the_same_answer() {
+    let bench = translate_bot().await;
+    let corpus: &[&str] = &[
+        "!translate",
+        "!translate ",
+        " !translate version ",
+        "!translate status",
+        "!translate  status",
+        "!translate status extra",
+        "!translate\tstatus",
+        "!translate\nversion",
+        "!Translate version",
+        "!TRANSLATE version",
+        "!translate Version",
+        "!translate stats",
+        "!translate version",
+        "!translate version now",
+        "!translate debug",
+        "!translate debug $nothing",
+        "!translate retry",
+        "!translate bogus",
+        "!translate help",
+        "!translatefoo",
+        "!translate-version",
+        "> <@a:x> hi\n\n!translate version",
+        "!help",
+    ];
+    let mut got = Vec::new();
+    for (n, body) in corpus.iter().enumerate() {
+        for (who, sender) in [("resident", ALICE), ("admin", ADMIN)] {
+            let before = bench.sent().await.len();
+            bench
+                .deliver(vec![from(sender)
+                    .text_msg(*body)
+                    .event_id(OwnedEventId::try_from(format!("$c{n}{who}")).unwrap())
+                    .into_raw_sync()])
+                .await;
+            let sent = bench.sent().await;
+            let answer = sent[before..]
+                .iter()
+                .map(|s| match s.first_line() {
+                    // the build's version and commit
+                    line if line.starts_with("🌍 translate-bot v") => {
+                        "🌍 translate-bot v…".to_owned()
+                    }
+                    line => line.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            got.push(format!("{who} {body:?} => {answer}"));
+        }
+    }
+    let want: &[&str] = &[
+        r##"resident "!translate" => "##,
+        r##"admin "!translate" => 🌍 !translate commands"##,
+        r##"resident "!translate " => "##,
+        r##"admin "!translate " => 🌍 !translate commands"##,
+        r##"resident " !translate version " => "##,
+        r##"admin " !translate version " => 🌍 translate-bot v…"##,
+        r##"resident "!translate status" => "##,
+        r##"admin "!translate status" => 🌍 translate-bot v…"##,
+        r##"resident "!translate  status" => "##,
+        r##"admin "!translate  status" => 🌍 translate-bot v…"##,
+        r##"resident "!translate status extra" => "##,
+        r##"admin "!translate status extra" => 🌍 translate-bot v…"##,
+        r##"resident "!translate\tstatus" => 🇩🇪 [de] !translate	status"##,
+        r##"admin "!translate\tstatus" => 🇩🇪 [de] !translate	status"##,
+        r##"resident "!translate\nversion" => 🇬🇧 [en] !translate"##,
+        r##"admin "!translate\nversion" => 🇬🇧 [en] !translate"##,
+        r##"resident "!Translate version" => 🇬🇧 [en] !Translate version"##,
+        r##"admin "!Translate version" => 🇬🇧 [en] !Translate version"##,
+        r##"resident "!TRANSLATE version" => 🇬🇧 [en] !TRANSLATE version"##,
+        r##"admin "!TRANSLATE version" => 🇬🇧 [en] !TRANSLATE version"##,
+        r##"resident "!translate Version" => "##,
+        r##"admin "!translate Version" => 🌍 !translate commands"##,
+        r##"resident "!translate stats" => "##,
+        r##"admin "!translate stats" => 📊 Translation stats"##,
+        r##"resident "!translate version" => "##,
+        r##"admin "!translate version" => 🌍 translate-bot v…"##,
+        r##"resident "!translate version now" => "##,
+        r##"admin "!translate version now" => 🌍 translate-bot v…"##,
+        r##"resident "!translate debug" => "##,
+        r##"admin "!translate debug" => 💡 Usage: !translate debug <event-id>"##,
+        r##"resident "!translate debug $nothing" => "##,
+        r##"admin "!translate debug $nothing" => 🤷 No record for $nothing."##,
+        r##"resident "!translate retry" => "##,
+        r##"admin "!translate retry" => 💡 Usage: !translate retry <event-id>"##,
+        r##"resident "!translate bogus" => "##,
+        r##"admin "!translate bogus" => 🌍 !translate commands"##,
+        r##"resident "!translate help" => "##,
+        r##"admin "!translate help" => 🌍 !translate commands"##,
+        r##"resident "!translatefoo" => 🇩🇪 [de] !translatefoo"##,
+        r##"admin "!translatefoo" => 🇩🇪 [de] !translatefoo"##,
+        r##"resident "!translate-version" => 🇬🇧 [en] !translate-version"##,
+        r##"admin "!translate-version" => 🇬🇧 [en] !translate-version"##,
+        r##"resident "> <@a:x> hi\n\n!translate version" => 🇬🇧 [en] !translate version"##,
+        r##"admin "> <@a:x> hi\n\n!translate version" => 🇬🇧 [en] !translate version"##,
+        r##"resident "!help" => 🇩🇪 [de] !help"##,
+        r##"admin "!help" => 🇩🇪 [de] !help"##,
+    ];
+    assert_eq!(got, want);
+}
