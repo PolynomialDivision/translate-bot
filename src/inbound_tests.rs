@@ -62,6 +62,11 @@ async fn translate_bot() -> Bench {
 
 /// [`translate_bot`], its pipeline going by `clock`.
 async fn translate_bot_started(clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Bench {
+    translate_bot_on(Db::open_in_memory().unwrap(), clock).await
+}
+
+/// [`translate_bot_started`] on the database `db`.
+async fn translate_bot_on(db: Db, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Bench {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("translate-inbound-{}", TransactionId::new()));
     let bot = server
@@ -84,7 +89,6 @@ async fn translate_bot_started(clock: impl Fn() -> SystemTime + Send + Sync + 's
         .await;
     let translation: TranslationConfig =
         toml::from_str("langs = [\"de\", \"en\"]\nmin_confidence = 0.0\nmax_attempts = 1").unwrap();
-    let db = Db::open_in_memory().unwrap();
     let state = BotState {
         lt_url: backend.uri(),
         lt_api_key: None,
@@ -722,4 +726,91 @@ async fn every_command_and_its_misspellings_get_the_same_answer() {
         r##"admin "!help" => 🇩🇪 [de] !help"##,
     ];
     assert_eq!(got, want);
+}
+
+/// A database as the image before the ledger left it: `$de` translated as `$translation-before`.
+fn database_before_the_ledger(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE translations (
+            original_event_id TEXT PRIMARY KEY,
+            bot_event_id       TEXT NOT NULL,
+            room_id            TEXT NOT NULL,
+            created_at         INTEGER NOT NULL
+        );
+        CREATE INDEX idx_translations_created_at ON translations(created_at);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO translations VALUES ('$de', '$translation-before', ?1, ?2)",
+        rusqlite::params![ROOM, db::now_secs() - 3600],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_translation_from_before_the_update_is_edited_and_taken_back() {
+    let store = std::env::temp_dir().join(format!("translate-before-{}", TransactionId::new()));
+    std::fs::create_dir_all(&store).unwrap();
+    let path = store.join("translate-bot.sqlite3");
+    database_before_the_ledger(&path);
+    let bench = translate_bot_on(Db::open(&path).unwrap(), SystemTime::now).await;
+    let alice = from(ALICE);
+
+    // the original once more (delivered again) is no second translation
+    bench
+        .deliver(vec![alice
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    // a retry by hand says it was translated
+    bench
+        .deliver(vec![from(ADMIN)
+            .text_msg("!translate retry $de")
+            .event_id(event_id!("$retry"))
+            .into_raw_sync()])
+        .await;
+    // an edit edits that translation
+    bench
+        .deliver(vec![alice
+            .text_msg(format!("* {GERMAN_EDITED}"))
+            .edit(
+                event_id!("$de"),
+                RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+            )
+            .event_id(event_id!("$edit"))
+            .into_raw_sync()])
+        .await;
+    // a redaction takes it back, a second one does nothing
+    for gone in [event_id!("$gone"), event_id!("$gone-again")] {
+        bench
+            .deliver(vec![alice
+                .redaction(event_id!("$de"))
+                .event_id(gone)
+                .into_raw_sync()])
+            .await;
+    }
+    let sent = bench.sent().await;
+    assert_eq!(
+        described(&sent),
+        [
+            line(
+                "✅ $de was already translated as $translation-before.",
+                "-",
+                "-"
+            ),
+            line(
+                &format!("* 🇬🇧 [en] {GERMAN_EDITED}"),
+                "m.replace",
+                "$translation-before"
+            ),
+            line("redact", "-", "$translation-before"),
+        ]
+    );
+    // the edit notifies nobody and keeps the translation's form
+    assert_eq!(sent[1].content["m.mentions"], json!({}));
+    assert_eq!(sent[1].content["m.new_content"]["m.mentions"], json!({}));
+    assert_eq!(sent[1].content["msgtype"], "m.text");
+    let _ = std::fs::remove_dir_all(&store);
 }
