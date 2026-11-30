@@ -127,7 +127,9 @@ async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> disp
         state.stats.late_retries.fetch_add(1, Ordering::Relaxed);
     }
     let _permit = Arc::clone(&state.inflight).acquire_owned().await;
-    let outcome = handle_message_core(state.clone(), event.room.clone(), message, call).await;
+    // asked for once more (`!translate retry`): its translation may have been taken away
+    let anew = event.origin == Origin::Requested;
+    let outcome = handle_message_core(state.clone(), event.room.clone(), message, call, anew).await;
     if late && outcome == CoreOutcome::Translated {
         state
             .stats
@@ -142,12 +144,14 @@ async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> disp
     }
 }
 
-/// `call`: what [`COMMANDS`] made of it, if it is a command.
+/// `call`: what [`COMMANDS`] made of it, if it is a command. `anew`: a translation of it may
+/// have been taken away before (an edit left nothing to translate), so one sent now is a new one.
 pub(crate) async fn handle_message_core(
     state: BotState,
     room: Room,
     event: OriginalSyncRoomMessageEvent,
     call: Option<Call>,
+    anew: bool,
 ) -> CoreOutcome {
     let started = Instant::now();
     let room_id = room.room_id().as_str().to_owned();
@@ -311,9 +315,15 @@ pub(crate) async fn handle_message_core(
     let message = with_answer(message, answer);
 
     // the same transaction for the same message: sent again (a restart before it was recorded),
-    // the homeserver answers with the translation it has
-    let key = state.ledger.send_key(event.event_id.as_str(), "");
-    let send_result = send::post(&room, &message, &key).await;
+    // the homeserver answers with the translation it has; one it has that was taken away is
+    // stepped over
+    let source = event.event_id.as_str();
+    let send_result = if anew {
+        state.ledger.send_anew(&room, source, "", &message).await
+    } else {
+        let key = state.ledger.send_key(source, "");
+        send::post(&room, &message, &key).await.map_err(Into::into)
+    };
     record_translated(
         &state.stats,
         &event.event_id,

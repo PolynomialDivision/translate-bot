@@ -873,3 +873,109 @@ async fn an_edit_or_a_redaction_in_another_room_leaves_the_translation_alone() {
     assert_eq!(sent.len(), 1, "{:?}", described(&sent));
     assert_eq!(bench.translation_of("$de").await, "$sent-1");
 }
+
+/// Alice's message `$de`, its edit `id` to `content`.
+fn edit_of_de(
+    id: &str,
+    content: RoomMessageEventContentWithoutRelation,
+) -> Raw<AnySyncTimelineEvent> {
+    from(ALICE)
+        .text_msg(format!("* {}", content.msgtype.body()))
+        .edit(event_id!("$de"), content)
+        .event_id(<&mxbot_common::matrix_sdk::ruma::EventId>::try_from(id).unwrap())
+        .into_raw_sync()
+}
+
+/// `!translate retry $de` from the admin, as event `id`.
+fn retry_de(id: &str) -> Raw<AnySyncTimelineEvent> {
+    from(ADMIN)
+        .text_msg("!translate retry $de")
+        .event_id(<&mxbot_common::matrix_sdk::ruma::EventId>::try_from(id).unwrap())
+        .into_raw_sync()
+}
+
+/// The bot with `$de` translated and the translation taken away again by an edit that left
+/// nothing to translate; the server answers `/event` for `$de` and for what the bot sent.
+async fn translation_taken_away() -> (Bench, String) {
+    let bench = translate_bot().await;
+    bench.server.serves_what_it_made().await;
+    serves_event(&bench, "$de", german("$de")).await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let first = bench.translation_of("$de").await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$emptied",
+            RoomMessageEventContentWithoutRelation::text_plain(" "),
+        )])
+        .await;
+    assert_eq!(
+        described(&bench.sent().await)[1..],
+        [line("redact", "-", &first)]
+    );
+    (bench, first)
+}
+
+#[tokio::test]
+async fn a_translation_taken_away_by_an_edit_is_made_anew_by_translate_retry() {
+    let (bench, first) = translation_taken_away().await;
+    bench.deliver(vec![retry_de("$retry")]).await;
+    bench.server.settle().await;
+    let again = bench.translation_of("$de").await;
+    assert_ne!(again, first, "the translation taken away is no translation");
+    let sent = described(&bench.sent().await);
+    assert!(
+        sent.contains(&line(&format!("🇬🇧 [en] {GERMAN}"), "m.thread", "$de")),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter().any(|(first, _, _)| first == "🔁 Retried $de."),
+        "{sent:?}"
+    );
+    // the new translation is there, not redacted
+    let shown = bench
+        .state
+        .bot
+        .client
+        .get_room(room(ROOM))
+        .unwrap()
+        .event(
+            <&mxbot_common::matrix_sdk::ruma::EventId>::try_from(again.as_str()).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let shown: Value = shown.raw().deserialize_as_unchecked().unwrap();
+    assert!(shown["unsigned"]["redacted_because"].is_null(), "{shown}");
+    assert_eq!(shown["content"]["body"], format!("🇬🇧 [en] {GERMAN}"));
+}
+
+#[tokio::test]
+async fn a_restart_between_sending_a_translation_anew_and_keeping_it_makes_no_second_one() {
+    let (bench, _) = translation_taken_away().await;
+    bench.deliver(vec![retry_de("$retry")]).await;
+    bench.server.settle().await;
+    let again = bench.translation_of("$de").await;
+    // as if the bot stopped after the send and before it kept the translation
+    bench.state.ledger.forget("$de").await.unwrap();
+    bench.deliver(vec![retry_de("$retry-after-restart")]).await;
+    bench.server.settle().await;
+    assert_eq!(bench.translation_of("$de").await, again);
+}
+
+#[tokio::test]
+async fn a_translation_taken_away_by_an_edit_is_not_made_anew_by_a_later_edit() {
+    let (bench, _) = translation_taken_away().await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    // as before the ledger: an edit of a message without a translation is not translated
+    assert_eq!(bench.sent().await.len(), 2);
+}
