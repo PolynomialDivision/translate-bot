@@ -81,7 +81,7 @@ type Edits = Live<Given, MemoryStore>;
 
 /// The bot's ledger of translations over `db`.
 fn translations(db: &Db) -> Translations {
-    Ledger::new("translate", SqliteStore::new(db.shared(), db::TRANSLATIONS))
+    Ledger::new("translate", SqliteStore::on(db.common(), db::TRANSLATIONS))
 }
 
 #[derive(Clone)]

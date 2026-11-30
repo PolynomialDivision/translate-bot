@@ -174,3 +174,85 @@ async fn a_database_the_image_before_left_is_read_and_carried_on() {
         Some("fr".to_owned())
     );
 }
+
+/// The tables, indexes and their SQL as SQLite keeps them, without the migrations' own table.
+pub(crate) fn schema(path: &Path) -> Vec<(String, String, Option<String>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE tbl_name != 'schema_migrations' ORDER BY type, name",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+pub(crate) fn applied_migrations(path: &Path) -> Vec<i64> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// How the image before opened its database (`Db::open` before `mxbot_common::sqlite`): WAL,
+/// a busy timeout, then its schema, every statement `IF NOT EXISTS` (the tables of
+/// [`TABLES_OF_THE_IMAGE_BEFORE`]). It looks at nothing else.
+pub(crate) fn opened_by_the_image_before(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.pragma_update(None, "busy_timeout", 5_000i64).unwrap();
+    conn.execute_batch(
+        &TABLES_OF_THE_IMAGE_BEFORE
+            .replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+            .replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS "),
+    )
+    .unwrap();
+}
+
+#[test]
+fn migration_1_keeps_a_database_of_the_image_before_and_makes_the_same_on_an_empty_one() {
+    let dir = TempDir::new();
+    let path = dir.0.join("before.sqlite3");
+    left_by_the_image_before(&path, db::now_secs());
+    let before = schema(&path);
+    drop(Db::open(&path).unwrap());
+    assert_eq!(schema(&path), before);
+    assert_eq!(applied_migrations(&path)[0], 1);
+
+    let empty = dir.0.join("empty.sqlite3");
+    drop(Db::open(&empty).unwrap());
+    assert_eq!(schema(&empty), schema(&path));
+    assert_eq!(applied_migrations(&empty), applied_migrations(&path));
+}
+
+#[tokio::test]
+async fn the_image_before_opens_a_database_this_one_opened_and_changes_nothing() {
+    let dir = TempDir::new();
+    for before in [false, true] {
+        let path = dir.0.join(format!("{before}.sqlite3"));
+        if before {
+            left_by_the_image_before(&path, db::now_secs());
+        }
+        let db = Db::open(&path).unwrap();
+        let room = <&RoomId>::try_from(ROOM).unwrap();
+        crate::translations(&db)
+            .record("$fr", room, "", eid("$translation-fr"))
+            .await
+            .unwrap();
+        drop(db);
+        let after = schema(&path);
+
+        // rolled back: the image before opens it, and the update again after that
+        opened_by_the_image_before(&path);
+        assert_eq!(schema(&path), after);
+        let db = Db::open(&path).unwrap();
+        let ledger = crate::translations(&db);
+        let translation = crate::translation_of(&ledger, &eid("$fr")).await;
+        assert_eq!(translation.unwrap(), Some(eid("$translation-fr")));
+    }
+}

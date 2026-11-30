@@ -1,8 +1,8 @@
 //! Durable state for translate-bot, kept in a sibling SQLite file next to
 //! matrix-sdk's own store (`matrix-sdk-{crypto,event-cache,media,state}.sqlite3`
 //! live directly in the same directory. This file is named distinctly and
-//! never touches their schema). Mirrors the `Db(Arc<Mutex<Connection>>)`
-//! pattern radar-bot already uses for its own `store/items.db`.
+//! never touches their schema), on `mxbot_common::sqlite`: one connection used
+//! off the runtime, numbered migrations.
 //!
 //! Two tables:
 //! - `translations`: original event ID -> bot's translation event ID, the store of the bot's
@@ -18,14 +18,19 @@
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use mxbot_common::ledger::sqlite::Table;
-use rusqlite::{params, Connection, OptionalExtension};
+use mxbot_common::{ledger::sqlite::Table, sqlite};
+use rusqlite::{params, OptionalExtension};
 
+/// The bot's migrations. Never edit one that has shipped: add the next.
+pub(crate) const MIGRATIONS: &sqlite::Migrations = &[(1, SCHEMA)];
+
+// Migration 1: the tables as the image before numbered migrations made them (it never changed
+// them): on its databases it changes nothing, on an empty one it makes the same tables.
+//
 // `original_event_id TEXT PRIMARY KEY` gives `translations` a unique index
 // for free, covering every lookup this module does (all keyed by
 // original_event_id). `event_outcomes.id` is likewise its own primary-key
@@ -112,138 +117,97 @@ pub struct DbEventOutcome {
 }
 
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db(sqlite::Db);
 
 impl Db {
+    /// Open (or create) the database at `path` and apply the migrations not applied yet. A
+    /// database from a newer image is refused.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).context("Failed to open translate-bot DB")?;
-        Self::from_connection(conn)
+        let conn = sqlite::open_connection(path, MIGRATIONS, sqlite::Options::default())
+            .context("Failed to open translate-bot DB")?;
+        Ok(Db(sqlite::Db::from_connection(conn)))
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory().context("Failed to open in-memory test DB")?;
-        Self::from_connection(conn)
+        Ok(Db(sqlite::Db::from_connection(sqlite::memory_connection(
+            MIGRATIONS,
+        )?)))
     }
 
-    fn from_connection(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // Wait up to 5s instead of immediately returning SQLITE_BUSY. This
-        // process is the only writer, but WAL readers can briefly overlap.
-        conn.pragma_update(None, "busy_timeout", 5_000i64)?;
-        // `CREATE TABLE/INDEX IF NOT EXISTS` is idempotent and safe to run
-        // on every startup, but it does NOT add columns to a table that
-        // already exists from a previous version. A future release adding
-        // a column must migrate it explicitly with `ensure_column` below
-        // (ALTER TABLE ADD COLUMN), the same pattern radar-bot already uses
-        // for its own store/items.db. Nothing needs it yet since this is a
-        // brand-new schema; see `ensure_column`'s own test for proof it works.
-        conn.execute_batch(SCHEMA)
-            .context("Failed to initialise translate-bot DB schema")?;
-        Ok(Db(Arc::new(Mutex::new(conn))))
-    }
-
-    /// The connection, shared with the ledger ([`TRANSLATIONS`]).
-    pub fn shared(&self) -> Arc<Mutex<Connection>> {
-        Arc::clone(&self.0)
+    /// The database as `mxbot_common` takes it (the ledger's store, [`TRANSLATIONS`]).
+    pub fn common(&self) -> &sqlite::Db {
+        &self.0
     }
 
     /// Best-effort append to the event-outcome history. Prunes rows beyond
     /// `EVENT_OUTCOMES_RETENTION`, keeping the most recent.
     pub async fn push_outcome(&self, outcome: DbEventOutcome) -> Result<()> {
-        let db = self.0.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO event_outcomes
+        self.0
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT INTO event_outcomes
                  (event_id, room_id, sender, msgtype, text_source, decision, reason,
                   source_lang, targets, matrix_send, duration_ms, at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    outcome.event_id,
-                    outcome.room_id,
-                    outcome.sender,
-                    outcome.msgtype,
-                    outcome.text_source,
-                    outcome.decision,
-                    outcome.reason,
-                    outcome.source_lang,
-                    outcome.targets,
-                    outcome.matrix_send,
-                    outcome.duration_ms,
-                    outcome.at,
-                ],
-            )?;
-            conn.execute(
-                "DELETE FROM event_outcomes WHERE id NOT IN (
+                    params![
+                        outcome.event_id,
+                        outcome.room_id,
+                        outcome.sender,
+                        outcome.msgtype,
+                        outcome.text_source,
+                        outcome.decision,
+                        outcome.reason,
+                        outcome.source_lang,
+                        outcome.targets,
+                        outcome.matrix_send,
+                        outcome.duration_ms,
+                        outcome.at,
+                    ],
+                )?;
+                conn.execute(
+                    "DELETE FROM event_outcomes WHERE id NOT IN (
                     SELECT id FROM event_outcomes ORDER BY id DESC LIMIT ?1
                  )",
-                params![EVENT_OUTCOMES_RETENTION],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("push_outcome task panicked")?
+                    params![EVENT_OUTCOMES_RETENTION],
+                )?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
     }
 
     /// Returns the most recent outcome recorded for `event_id`, if any.
     pub async fn find_outcome(&self, event_id: &str) -> Result<Option<DbEventOutcome>> {
-        let db = self.0.clone();
         let event_id = event_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock().unwrap();
-            conn.query_row(
-                "SELECT event_id, room_id, sender, msgtype, text_source, decision, reason,
+        self.0
+            .run(move |conn| {
+                conn.query_row(
+                    "SELECT event_id, room_id, sender, msgtype, text_source, decision, reason,
                         source_lang, targets, matrix_send, duration_ms, at
                  FROM event_outcomes WHERE event_id = ?1 ORDER BY id DESC LIMIT 1",
-                params![event_id],
-                |row| {
-                    Ok(DbEventOutcome {
-                        event_id: row.get(0)?,
-                        room_id: row.get(1)?,
-                        sender: row.get(2)?,
-                        msgtype: row.get(3)?,
-                        text_source: row.get(4)?,
-                        decision: row.get(5)?,
-                        reason: row.get(6)?,
-                        source_lang: row.get(7)?,
-                        targets: row.get(8)?,
-                        matrix_send: row.get(9)?,
-                        duration_ms: row.get(10)?,
-                        at: row.get(11)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(anyhow::Error::from)
-        })
-        .await
-        .context("find_outcome task panicked")?
+                    params![event_id],
+                    |row| {
+                        Ok(DbEventOutcome {
+                            event_id: row.get(0)?,
+                            room_id: row.get(1)?,
+                            sender: row.get(2)?,
+                            msgtype: row.get(3)?,
+                            text_source: row.get(4)?,
+                            decision: row.get(5)?,
+                            reason: row.get(6)?,
+                            source_lang: row.get(7)?,
+                            targets: row.get(8)?,
+                            matrix_send: row.get(9)?,
+                            duration_ms: row.get(10)?,
+                            at: row.get(11)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(anyhow::Error::from)
+            })
+            .await
     }
-}
-
-/// Adds `column` to `table` if it isn't already present. The migration hook
-/// for evolving this schema in a future release without losing existing
-/// data: `CREATE TABLE IF NOT EXISTS` alone only handles brand-new tables,
-/// not new columns on ones that already exist from a previous version. Same
-/// pattern as radar-bot's `db.rs`. Not called yet (nothing to migrate in a
-/// brand-new schema); kept ready and proven by the test below.
-#[allow(dead_code)]
-fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|name| name == column);
-
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-            [],
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -253,7 +217,7 @@ mod tests {
     fn ledger(db: &Db) -> mxbot_common::ledger::Ledger<mxbot_common::ledger::sqlite::SqliteStore> {
         mxbot_common::ledger::Ledger::new(
             "translate",
-            mxbot_common::ledger::sqlite::SqliteStore::new(db.shared(), TRANSLATIONS),
+            mxbot_common::ledger::sqlite::SqliteStore::on(db.common(), TRANSLATIONS),
         )
     }
 
@@ -284,13 +248,13 @@ mod tests {
         // in the table as the image before the ledger wrote it
         let row: (String, String) = db
             .0
-            .lock()
-            .unwrap()
-            .query_row(
+            .with(|conn| {
+                Ok(conn.query_row(
                 "SELECT bot_event_id, room_id FROM translations WHERE original_event_id = '$a:example.org'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?)
+            })
             .unwrap();
         assert_eq!(
             row,
@@ -301,13 +265,13 @@ mod tests {
         );
 
         // backdated past the age limit: gone with the next record, a recent one stays
-        db.0.lock()
-            .unwrap()
-            .execute(
+        db.0.with(|conn| {
+            Ok(conn.execute(
                 "UPDATE translations SET created_at = ?1",
                 params![now_secs() - TRANSLATIONS_MAX_AGE_SECS - 1],
-            )
-            .unwrap();
+            )?)
+        })
+        .unwrap();
         ledger
             .record("$new:example.org", room, "", eid("$bot3:example.org"))
             .await
@@ -348,25 +312,5 @@ mod tests {
         let found = db.find_outcome("$ev:example.org").await.unwrap().unwrap();
         assert_eq!(found.decision, "translate");
         assert_eq!(found.reason, None);
-    }
-
-    #[test]
-    fn ensure_column_adds_missing_column_and_is_idempotent() {
-        let db = Db::open_in_memory().unwrap();
-        let conn = db.0.lock().unwrap();
-        conn.execute_batch("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
-            .unwrap();
-
-        ensure_column(&conn, "probe", "extra", "TEXT").unwrap();
-        conn.execute("INSERT INTO probe (id, extra) VALUES (1, 'hi')", [])
-            .unwrap();
-        let value: String = conn
-            .query_row("SELECT extra FROM probe WHERE id = 1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(value, "hi");
-
-        // Calling again with the column already present must be a silent
-        // no-op, not an error (this runs on every startup).
-        ensure_column(&conn, "probe", "extra", "TEXT").unwrap();
     }
 }
