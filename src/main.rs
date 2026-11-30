@@ -34,8 +34,12 @@ use std::{
 };
 
 use mxbot_common::{
+    command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig},
-    dispatch::{self, Edit, Event, InboundBuilder, Kind, Origin, Redaction, Said, Undecryptable},
+    dispatch::{
+        self, Call, Command, Edit, Event, InboundBuilder, Kind, Origin, Redaction, Said,
+        Undecryptable,
+    },
     format::Message,
     matrix_sdk,
     send::{self, SendKey},
@@ -198,18 +202,27 @@ async fn main() -> Result<()> {
     .await
 }
 
-/// What the bot receives (the admin console runs in the pipeline): messages and their edits
-/// (admin commands and translation), redactions, and word of an event that cannot be read yet
+/// What the bot receives (the admin console runs in the pipeline): its admin commands
+/// ([`COMMANDS`]), messages and their edits (translation), redactions, and word of an event that cannot be read yet
 /// (it comes to its handler once its key is there). What was sent while the bot was away, at
 /// its start or in a gap of the sync, as far back as `catch_up_minutes`.
 fn inbound(state: &BotState) -> InboundBuilder {
-    let (messages, edits, redactions, unreadable) =
-        (state.clone(), state.clone(), state.clone(), state.clone());
+    let (commands, messages, edits, redactions, unreadable) = (
+        state.clone(),
+        state.clone(),
+        state.clone(),
+        state.clone(),
+        state.clone(),
+    );
     let mut builder = state.bot.inbound();
     if let Some(window) = state.translation.catch_up() {
         builder = builder.catch_up(window);
     }
     builder
+        .commands(COMMANDS)
+        .on_command(move |event: Event, command: Command| {
+            handle_command(commands.clone(), event, command.call)
+        })
         .on_message(move |event: Event, _: Said| handle_message(messages.clone(), event))
         .on_edit(move |event: Event, _: Edit| handle_message(edits.clone(), event))
         .on_redaction(move |event: Event, redaction: Redaction| {

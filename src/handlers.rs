@@ -158,10 +158,40 @@ pub(crate) fn source_content(msgtype: &MessageType) -> Result<SourceContent, Ski
     })
 }
 
+/// The admin commands, in genuine m.text only (not m.emote), spelled exactly so; a reply's
+/// quoted fallback makes a message no command (it is translated). Words after `version`, `status`
+/// and `stats` are ignored. The help is written by hand ([`handle_message_core`]).
+pub(crate) const COMMANDS: Commands = Commands::family(
+    "translate",
+    &[
+        Spec::new("status", "🩺", "status").admin(),
+        Spec::new("stats", "📊", "stats").admin(),
+        Spec::new("version", "🏷️", "version").admin(),
+        Spec::new("debug", "🔍", "debug")
+            .usage("<event-id>")
+            .admin(),
+        Spec::new("retry", "🔁", "retry")
+            .usage("<event-id>")
+            .admin(),
+    ],
+)
+.case_sensitive()
+.raw_body();
+
+/// A command of [`COMMANDS`]: the way of a message ([`handle_message`]), where it is answered
+/// instead of translated.
+pub(crate) async fn handle_command(state: BotState, event: Event, call: Call) -> dispatch::Outcome {
+    handle_event(state, event, Some(call)).await
+}
+
 /// A message or an edit from the pipeline (live, decrypted late, or due again after a failure):
 /// an inflight slot, then [`handle_message_core`]; a failure for a passing reason is handed over
 /// again later ([`RETRY_AFTER_FAILURE`]).
 pub(crate) async fn handle_message(state: BotState, event: Event) -> dispatch::Outcome {
+    handle_event(state, event, None).await
+}
+
+async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> dispatch::Outcome {
     let Some(message) = event.message_event() else {
         return dispatch::Outcome::Done;
     };
@@ -178,7 +208,7 @@ pub(crate) async fn handle_message(state: BotState, event: Event) -> dispatch::O
         state.stats.late_retries.fetch_add(1, Ordering::Relaxed);
     }
     let _permit = Arc::clone(&state.inflight).acquire_owned().await;
-    let outcome = handle_message_core(state.clone(), event.room.clone(), message).await;
+    let outcome = handle_message_core(state.clone(), event.room.clone(), message, call).await;
     if late && outcome == CoreOutcome::Translated {
         state
             .stats
@@ -193,10 +223,12 @@ pub(crate) async fn handle_message(state: BotState, event: Event) -> dispatch::O
     }
 }
 
+/// `call`: what [`COMMANDS`] made of it, if it is a command.
 pub(crate) async fn handle_message_core(
     state: BotState,
     room: Room,
     event: OriginalSyncRoomMessageEvent,
+    call: Option<Call>,
 ) -> CoreOutcome {
     let started = Instant::now();
     let room_id = room.room_id().as_str().to_owned();
@@ -272,39 +304,34 @@ pub(crate) async fn handle_message_core(
     // mapping. Held for the rest of this function, across every await below.
     let _pending_guard = mark_pending(&state.pending_translations, &event.event_id);
 
-    // Admin command family, in genuine m.text only (not m.emote): !translate status | stats |
-    // debug <event-id> | retry <event-id> | version
-    if let MessageType::Text(text) = &event.content.msgtype {
-        let raw = text.body.trim();
-        if raw == "!translate" || raw.starts_with("!translate ") {
-            if !state.bot.is_admin(&event.sender) {
+    // Admin command family ([`COMMANDS`]): !translate status | stats | debug <event-id> |
+    // retry <event-id> | version
+    if let Some(call) = call {
+        let (subcommand, arg) = match &call {
+            Call::Run { spec, rest, .. } => (spec.name, rest.as_str()),
+            Call::Unknown(_) if state.bot.is_admin(&event.sender) => ("", ""),
+            Call::Refused(_) | Call::Unknown(_) => {
                 warn!("!translate from non-admin {}, ignored", event.sender);
                 return CoreOutcome::Skipped;
             }
-            let rest = raw["!translate".len()..].trim();
-            let (subcommand, arg) = rest
-                .split_once(char::is_whitespace)
-                .map(|(a, b)| (a, b.trim()))
-                .unwrap_or((rest, ""));
-            let reply = match subcommand {
-                "status" => translate_status_report(&state).await,
-                "stats" => translate_stats_report(&state),
-                "debug" => translate_debug_report(&state, arg).await,
-                "version" => translate_version_report(),
-                "retry" => translate_retry_command(&state, &room, arg).await,
-                _ => "🌍 !translate commands\n\
-                      🩺 status · 📊 stats · 🏷️ version\n\
-                      🔍 debug <event-id>\n\
-                      🔁 retry <event-id>"
-                    .to_owned(),
-            };
-            if let Err(e) =
-                send::post(&room, &Message::plain(reply).notice(), &SendKey::fresh()).await
-            {
-                warn!("Failed to send !translate reply: {e}");
-            }
-            return CoreOutcome::Skipped;
+        };
+        let reply = match subcommand {
+            "status" => translate_status_report(&state).await,
+            "stats" => translate_stats_report(&state),
+            "debug" => translate_debug_report(&state, arg).await,
+            "version" => translate_version_report(),
+            "retry" => translate_retry_command(&state, &room, arg).await,
+            _ => "🌍 !translate commands\n\
+                  🩺 status · 📊 stats · 🏷️ version\n\
+                  🔍 debug <event-id>\n\
+                  🔁 retry <event-id>"
+                .to_owned(),
+        };
+        if let Err(e) = send::post(&room, &Message::plain(reply).notice(), &SendKey::fresh()).await
+        {
+            warn!("Failed to send !translate reply: {e}");
         }
+        return CoreOutcome::Skipped;
     }
 
     let (context, msgtype_label, text_source) = match media_caption_kind(&event.content.msgtype) {
