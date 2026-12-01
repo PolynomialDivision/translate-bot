@@ -148,15 +148,11 @@ impl Bench {
     }
 
     /// `events` in the room, one sync, handled.
+    /// The server serves them at `/event` afterwards, as a homeserver does.
     async fn deliver(&self, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        deliver(
-            self.server.server(),
-            &self.state.bot.client,
-            &self.inbound,
-            room(ROOM),
-            events,
-        )
-        .await;
+        self.server
+            .deliver(&self.state.bot.client, &self.inbound, room(ROOM), events)
+            .await;
     }
 
     async fn sent(&self) -> Vec<Sent> {
@@ -1264,6 +1260,152 @@ async fn a_translation_taken_away_before_restarts_is_made_anew_after_them_by_the
     // and as before again: translated anew, once
     let bench = bench.restarted(Db::open(&path).unwrap(), TRANSLATION).await;
     bench.deliver(vec![edit_back("$text-again")]).await;
+    assert_eq!(
+        made_after(&bench, 2).await,
+        [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]
+    );
+}
+
+/// Bob's edit of `$de` to `content`, as event `id`.
+fn bobs_edit_of_de(
+    id: &str,
+    content: RoomMessageEventContentWithoutRelation,
+) -> Raw<AnySyncTimelineEvent> {
+    from("@bob:example.org")
+        .text_msg(format!("* {}", content.msgtype.body()))
+        .edit(event_id!("$de"), content)
+        .event_id(<&mxbot_common::matrix_sdk::ruma::EventId>::try_from(id).unwrap())
+        .into_raw_sync()
+}
+
+#[tokio::test]
+async fn an_edit_not_by_the_sender_of_the_original_changes_no_translation() {
+    let bench = translate_bot().await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let translation = bench.translation_of("$de").await;
+    // Bob rewrites Alice's message, then empties it: clients show neither, the spec ignores
+    // both (the server refuses neither)
+    bench
+        .deliver(vec![bobs_edit_of_de(
+            "$rewritten-by-bob",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    bench
+        .deliver(vec![bobs_edit_of_de(
+            "$emptied-by-bob",
+            RoomMessageEventContentWithoutRelation::text_plain(" "),
+        )])
+        .await;
+    assert_eq!(described(&bench.sent().await)[1..], []);
+    assert_eq!(bench.translation_of("$de").await, translation);
+
+    // Alice's edit edits it as before
+    bench
+        .deliver(vec![edit_of_de(
+            "$by-alice",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert_eq!(
+        described(&bench.sent().await)[1..],
+        [line(
+            &format!("* 🇬🇧 [en] {GERMAN_EDITED}"),
+            "m.replace",
+            &translation
+        )]
+    );
+}
+
+/// While on, `/event` answers 503 (a homeserver restarting); mounted above every other answer.
+#[derive(Clone, Default)]
+struct EventsDown(Arc<std::sync::atomic::AtomicBool>);
+
+impl wiremock::Match for EventsDown {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        self.0.load(Ordering::SeqCst)
+            && request.method.as_str() == "GET"
+            && request.url.path().contains("/event/")
+    }
+}
+
+#[tokio::test]
+async fn an_edit_whose_original_the_server_cannot_show_yet_is_handled_once_it_can() {
+    let bench = translate_bot().await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let translation = bench.translation_of("$de").await;
+    let down = EventsDown::default();
+    down.0.store(true, Ordering::SeqCst);
+    wiremock::Mock::given(down.clone())
+        .respond_with(mxbot_common::testing::matrix_error(503, "M_UNKNOWN"))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$edit",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert_eq!(described(&bench.sent().await)[1..], []);
+
+    // the bot starts again a minute later; the server is back
+    down.0.store(false, Ordering::SeqCst);
+    bench.inbound.abort();
+    let later = inbound(&bench.state)
+        .clock(|| SystemTime::now() + Duration::from_secs(60))
+        .start()
+        .await
+        .unwrap();
+    later.settled().await;
+    assert_eq!(
+        described(&bench.sent().await)[1..],
+        [line(
+            &format!("* 🇬🇧 [en] {GERMAN_EDITED}"),
+            "m.replace",
+            &translation
+        )]
+    );
+}
+
+#[tokio::test]
+async fn an_edit_back_whose_original_the_server_cannot_show_yet_is_translated_once_it_can() {
+    let (bench, _) = translation_taken_away().await;
+    let down = EventsDown::default();
+    down.0.store(true, Ordering::SeqCst);
+    wiremock::Mock::given(down.clone())
+        .respond_with(mxbot_common::testing::matrix_error(503, "M_UNKNOWN"))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert_eq!(made_after(&bench, 2).await, []);
+
+    // the bot starts again a minute later; the server is back
+    down.0.store(false, Ordering::SeqCst);
+    bench.inbound.abort();
+    let later = inbound(&bench.state)
+        .clock(|| SystemTime::now() + Duration::from_secs(60))
+        .start()
+        .await
+        .unwrap();
+    later.settled().await;
+    bench.server.settle().await;
     assert_eq!(
         made_after(&bench, 2).await,
         [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]

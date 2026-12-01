@@ -11,6 +11,8 @@ pub(crate) enum CoreOutcome {
     Failed {
         retry_later: bool,
     },
+    /// The server could not say what the bot must know first: handed over again shortly.
+    AskAgain,
 }
 
 /// Returns `Some((kind, caption))` for a msgtype that has a caption slot
@@ -140,6 +142,7 @@ async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> disp
         CoreOutcome::Failed { retry_later: true } => {
             dispatch::Outcome::RetryIn(retry_after_failure(event.origin))
         }
+        CoreOutcome::AskAgain => dispatch::Outcome::RetryIn(mxbot_common::private::ASK_AGAIN),
         _ => dispatch::Outcome::Done,
     }
 }
@@ -195,7 +198,7 @@ pub(crate) async fn handle_message_core(
     if let Some(Relation::Replacement(ref replacement)) = event.content.relates_to {
         let original_event_id = replacement.event_id.clone();
         let new_content = replacement.new_content.clone();
-        return handle_edit(state, room, &sender, original_event_id, new_content).await;
+        return handle_edit(state, room, &event.sender, original_event_id, new_content).await;
     }
 
     // Idempotency guard: if this event_id was already translated, don't do
@@ -475,7 +478,7 @@ pub(crate) fn edit_leaves_nothing_to_translate(reason: SkipReason) -> bool {
 pub(crate) async fn handle_edit(
     state: BotState,
     room: Room,
-    sender: &str,
+    sender: &UserId,
     original_event_id: OwnedEventId,
     new_content: RoomMessageEventContentWithoutRelation,
 ) -> CoreOutcome {
@@ -523,9 +526,22 @@ pub(crate) async fn handle_edit(
         return skip(SkipReason::EditUnknownEvent);
     };
 
+    // only its sender's edit counts (the server refuses no other's); the bot keeps no sender
+    match Original::ask(&room, &original_event_id, sender).await {
+        Original::BySender(_) => {}
+        Original::NotBySender => return skip(SkipReason::EditUnknownEvent),
+        Original::Unsure => return CoreOutcome::AskAgain,
+    }
+
     // Use ONLY m.new_content as the source of truth (full replacement, not a diff).
     let translation = state.translation_for_room(&room_id);
-    let pipeline = state.pipeline(&translation, "edit", &room_id, sender, &original_event_id);
+    let pipeline = state.pipeline(
+        &translation,
+        "edit",
+        &room_id,
+        sender.as_str(),
+        &original_event_id,
+    );
     let result = match source_content(&new_content.msgtype) {
         Ok(source) => translate_source(&state, &pipeline, &source).await,
         Err(_) => Err(NotTranslated::Skipped(SkipReason::EditNoTranslatableText)),
@@ -596,21 +612,31 @@ pub(crate) async fn handle_edit(
 
 /// An edit by its sender of `original`, whose translation an earlier edit took away: the
 /// original as it is now (its thread, `new_content`) is translated as a new message would be,
-/// over [`Ledger::send_anew`]. Like an edit, it is not tried again later.
+/// over [`Ledger::send_anew`]. Like an edit, it is not tried again later once it is read.
 async fn translate_anew(
     state: BotState,
     room: Room,
-    sender: &str,
+    sender: &UserId,
     original: OwnedEventId,
     new_content: RoomMessageEventContentWithoutRelation,
 ) -> CoreOutcome {
     let started = Instant::now();
-    let fetched = match room.event(&original, None).await {
-        Ok(fetched) => fetched,
-        Err(e) => {
-            warn!("Could not fetch {original} to translate it anew: {e}");
-            return CoreOutcome::Failed { retry_later: false };
+    let fetched = match Original::ask(&room, &original, sender).await {
+        Original::BySender(fetched) => fetched,
+        Original::NotBySender => {
+            info!("Edit of {original} by {sender}, not by its sender: not translated anew");
+            record_skip(
+                &state.stats,
+                &original,
+                room.room_id().as_str(),
+                Some(sender.as_str()),
+                new_content.msgtype.msgtype(),
+                "edit",
+                SkipReason::EditUnknownEvent,
+            );
+            return CoreOutcome::Skipped;
         }
+        Original::Unsure => return CoreOutcome::AskAgain,
     };
     let mut event: OriginalSyncRoomMessageEvent = match fetched.raw().deserialize_as_unchecked() {
         Ok(event) => event,
@@ -619,19 +645,6 @@ async fn translate_anew(
             return CoreOutcome::Skipped;
         }
     };
-    if event.sender.as_str() != sender {
-        info!("Edit of {original} by {sender}, not by its sender: not translated anew");
-        record_skip(
-            &state.stats,
-            &original,
-            room.room_id().as_str(),
-            Some(sender),
-            new_content.msgtype.msgtype(),
-            "edit",
-            SkipReason::EditUnknownEvent,
-        );
-        return CoreOutcome::Skipped;
-    }
     info!("Translating {original} anew: an edit took its translation away, this one has text");
     event.content.msgtype = new_content.msgtype;
     translate_message(&state, &room, &event, true, started).await

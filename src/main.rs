@@ -39,7 +39,7 @@ use mxbot_common::{
     command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig},
     dispatch::{
-        self, Call, Command, Edit, Event, InboundBuilder, Kind, Origin, Redaction, Said,
+        self, Call, Command, Edit, Event, InboundBuilder, Kind, Origin, Original, Redaction, Said,
         Undecryptable,
     },
     format::Message,
