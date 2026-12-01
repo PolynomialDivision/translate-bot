@@ -1411,3 +1411,141 @@ async fn an_edit_back_whose_original_the_server_cannot_show_yet_is_translated_on
         [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]
     );
 }
+
+/// While `away` is set, the homeserver refuses `PUT` requests whose path matches `path`.
+async fn refuses_while(bench: &Bench, path: &str) -> Arc<std::sync::atomic::AtomicBool> {
+    struct While(Arc<std::sync::atomic::AtomicBool>);
+    impl wiremock::Match for While {
+        fn matches(&self, _: &wiremock::Request) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path_regex(path))
+        .and(While(Arc::clone(&away)))
+        .respond_with(wiremock::ResponseTemplate::new(502))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    away
+}
+
+/// The bot started again `minutes` later on the same homeserver and database, its retries due.
+async fn later(bench: &Bench, minutes: u64) -> mxbot_common::dispatch::Inbound {
+    bench.inbound.abort();
+    let later = inbound(&bench.state)
+        .clock(move || SystemTime::now() + Duration::from_secs(minutes * 60))
+        .start()
+        .await
+        .unwrap();
+    later.settled().await;
+    later
+}
+
+/// The homeserver away (restarting) when the translation goes: tried again 5 minutes later
+/// with the same transaction ID, also after a restart, and kept, so an edit or a redaction of
+/// the original finds it (no orphan); one translation in the room.
+#[tokio::test]
+async fn a_translation_the_homeserver_refused_goes_once_five_minutes_later_also_after_a_restart() {
+    mxbot_common::testing::quick_retries();
+    let bench = translate_bot().await;
+    let away = refuses_while(&bench, r"/send/m\.room\.message/").await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let tried = bench.sent().await.len();
+    assert!(tried > 0, "it was tried");
+    away.store(false, Ordering::SeqCst);
+    later(&bench, 6).await;
+    let sent = bench.sent().await;
+    assert_eq!(
+        described(&sent[tried..]),
+        [line(&format!("🇬🇧 [en] {GERMAN}"), "m.thread", "$de")]
+    );
+    let txns = bench
+        .server
+        .requests_to("/send/m.room.message/")
+        .await
+        .iter()
+        .map(|r| r.url.path().rsplit('/').next().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(txns.len(), 1, "one transaction ID: {txns:?}");
+    assert!(!bench.translation_of("$de").await.is_empty());
+}
+
+/// The original redacted before the translation could go (the homeserver away): the try
+/// after it sends nothing, no translation of a message that is gone.
+#[tokio::test]
+async fn a_translation_whose_original_is_gone_before_its_retry_is_not_sent() {
+    mxbot_common::testing::quick_retries();
+    let bench = translate_bot().await;
+    let away = refuses_while(&bench, r"/send/m\.room\.message/").await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    away.store(false, Ordering::SeqCst);
+    bench
+        .deliver(vec![from(ALICE)
+            .redaction(event_id!("$de"))
+            .event_id(event_id!("$gone"))
+            .into_raw_sync()])
+        .await;
+    // the server serves the original redacted now
+    serves_event(
+        &bench,
+        "$de",
+        json!({"type": "m.room.message", "event_id": "$de", "room_id": ROOM, "sender": ALICE,
+               "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+               "content": {}, "unsigned": {"redacted_because": {"type": "m.room.redaction",
+               "event_id": "$gone", "sender": ALICE, "content": {"redacts": "$de"},
+               "origin_server_ts": 0}}}),
+    )
+    .await;
+    let tried = bench.sent().await.len();
+    later(&bench, 6).await;
+    assert_eq!(described(&bench.sent().await[tried..]), []);
+}
+
+/// The homeserver away when a translation is to be taken back with its original: tried again
+/// 5 minutes later, also after a restart, until it is gone (the same redaction once more).
+#[tokio::test]
+async fn taking_a_translation_back_the_homeserver_refused_is_tried_again_also_after_a_restart() {
+    mxbot_common::testing::quick_retries();
+    let bench = translate_bot().await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    let translation = bench.translation_of("$de").await;
+    let away = refuses_while(&bench, r"/redact/").await;
+    bench
+        .deliver(vec![from(ALICE)
+            .redaction(event_id!("$de"))
+            .event_id(event_id!("$gone"))
+            .into_raw_sync()])
+        .await;
+    let tried = bench.sent().await.len();
+    away.store(false, Ordering::SeqCst);
+    later(&bench, 6).await;
+    let sent = bench.sent().await;
+    assert_eq!(
+        described(&sent[tried..]),
+        [line("redact", "-", &translation)]
+    );
+    // gone, and forgotten: a replay of the redaction does nothing more
+    assert!(
+        translation_of(&bench.state.ledger, &"$de".try_into().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

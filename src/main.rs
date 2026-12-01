@@ -246,10 +246,10 @@ fn inbound(state: &BotState) -> InboundBuilder {
             async move {
                 let Some(redacted_id) = redaction.target else {
                     warn!("Redaction event has no `redacts` field, ignoring");
-                    return;
+                    return dispatch::Outcome::Done;
                 };
                 let _permit = Arc::clone(&state.inflight).acquire_owned().await;
-                handle_redaction(state, event.room.room_id(), redacted_id).await;
+                handle_redaction(state, &event, redacted_id).await
             }
         })
         .on_undecryptable(move |event: Event, _: Undecryptable| {

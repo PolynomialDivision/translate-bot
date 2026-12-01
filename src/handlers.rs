@@ -366,8 +366,11 @@ async fn translate_message(
             CoreOutcome::Translated
         }
         Err(e) => {
+            // the homeserver away (restarting, say): tried again later under the same
+            // transaction ID, so it is one translation, and kept when it goes (no orphan); an
+            // original redacted meanwhile comes back without text and is not translated
             error!("Failed to send {context} translation: {e}");
-            CoreOutcome::Failed { retry_later: false }
+            CoreOutcome::Failed { retry_later: true }
         }
     }
 }
@@ -390,8 +393,14 @@ pub(crate) async fn translation_of(
 }
 
 /// Called when a redaction event is received. If `redacted_id` is an original
-/// message the bot translated, redacts the bot's translation too.
-pub(crate) async fn handle_redaction(state: BotState, room: &RoomId, redacted_id: OwnedEventId) {
+/// message the bot translated, redacts the bot's translation too; one that could not be
+/// taken back (the homeserver away) is tried again later ([`retry_after_failure`]).
+pub(crate) async fn handle_redaction(
+    state: BotState,
+    event: &Event,
+    redacted_id: OwnedEventId,
+) -> dispatch::Outcome {
+    let room = event.room.room_id();
     let _hold = state.ledger.hold(redacted_id.as_str()).await;
     // an original that is gone is not translated anew by an edit
     if let Err(e) = state.taken_away.forget(redacted_id.as_str()).await {
@@ -402,19 +411,22 @@ pub(crate) async fn handle_redaction(state: BotState, room: &RoomId, redacted_id
         Ok(id) => id,
         Err(e) => {
             warn!("Failed to look up translation for redacted {redacted_id}: {e}");
-            return;
+            return dispatch::Outcome::Done;
         }
     };
 
     let Some(bot_event_id) = bot_event_id else {
-        return;
+        return dispatch::Outcome::Done;
     };
 
     info!(
         "Original message {redacted_id} was redacted: \
          redacting bot translation {bot_event_id}"
     );
-    redact_translation(&state, room, &redacted_id).await;
+    match redact_translation(&state, room, &redacted_id).await {
+        true => dispatch::Outcome::Done,
+        false => dispatch::Outcome::RetryIn(retry_after_failure(event.origin)),
+    }
 }
 
 /// Redacts the bot's translation of `original_event_id` in `room` (the original's: a redaction

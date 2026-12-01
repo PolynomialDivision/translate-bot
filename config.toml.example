@@ -76,7 +76,9 @@ min_confidence = 0.5
 # (rejected, empty, 4xx), once more as plain text.
 # When every target failed transiently or by the overall deadline (the backend
 # restarting, say), the message is tried again after 5 and 20 minutes, also
-# across a restart; a message that could not be decrypted when it arrived is
+# across a restart; so is a translation the homeserver did not take (restarting,
+# say: the same transaction, one translation) and taking a translation back
+# with its original. A message that could not be decrypted when it arrived is
 # translated once its key comes (within an hour).
 # What was sent while the bot was away (stopped, or a gap in its sync) is
 # translated at its start or after the gap, as far back as catch_up_minutes; a
