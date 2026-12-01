@@ -4,7 +4,7 @@
 //! never touches their schema), on `mxbot_common::sqlite`: one connection used
 //! off the runtime, numbered migrations.
 //!
-//! Two tables:
+//! Three tables:
 //! - `translations`: original event ID -> bot's translation event ID, the store of the bot's
 //!   ledger ([`TRANSLATIONS`], `mxbot_common::ledger`). This is correctness-critical (edits,
 //!   redactions, and duplicate-prevention all depend on it), so writes are awaited by the
@@ -12,8 +12,10 @@
 //! - `event_outcomes`: a history of what happened to recent events, for
 //!   `!translate debug`. This is diagnostics-only, so the caller treats
 //!   failures as non-fatal and writes it best-effort/fire-and-forget.
+//! - `taken_away`: originals whose translation an edit took away ([`TakenAway`]), so that an
+//!   edit back to text translates them anew.
 //!
-//! Both tables are pruned to a bounded number of rows on every insert so the
+//! All three are pruned to a bounded number of rows on every insert so the
 //! database cannot grow without limit.
 
 use std::{
@@ -26,7 +28,7 @@ use mxbot_common::{ledger::sqlite::Table, sqlite};
 use rusqlite::{params, OptionalExtension};
 
 /// The bot's migrations. Never edit one that has shipped: add the next.
-pub(crate) const MIGRATIONS: &sqlite::Migrations = &[(1, SCHEMA)];
+pub(crate) const MIGRATIONS: &sqlite::Migrations = &[(1, SCHEMA), (2, TAKEN_AWAY)];
 
 // Migration 1: the tables as the image before numbered migrations made them (it never changed
 // them): on its databases it changes nothing, on an empty one it makes the same tables.
@@ -60,6 +62,19 @@ CREATE TABLE IF NOT EXISTS event_outcomes (
     at          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_event_outcomes_event_id ON event_outcomes(event_id);
+";
+
+// Migration 2: the originals whose translation the bot took away because an edit left nothing
+// to translate ([`TakenAway`]): an edit back to text translates the original anew. A row is the
+// translation's row as it was (room, `created_at`), kept no longer than that translation would
+// have been.
+const TAKEN_AWAY: &str = "
+CREATE TABLE taken_away (
+    original_event_id TEXT PRIMARY KEY,
+    room_id           TEXT NOT NULL,
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX idx_taken_away_created_at ON taken_away(created_at);
 ";
 
 /// `translations` rows are functional state (edits/redactions/dedup depend
@@ -140,6 +155,11 @@ impl Db {
         &self.0
     }
 
+    /// The originals whose translation the bot took away.
+    pub fn taken_away(&self) -> TakenAway {
+        TakenAway(self.0.clone())
+    }
+
     /// Best-effort append to the event-outcome history. Prunes rows beyond
     /// `EVENT_OUTCOMES_RETENTION`, keeping the most recent.
     pub async fn push_outcome(&self, outcome: DbEventOutcome) -> Result<()> {
@@ -205,6 +225,73 @@ impl Db {
                 )
                 .optional()
                 .map_err(anyhow::Error::from)
+            })
+            .await
+    }
+}
+
+/// The originals whose translation the bot took away because an edit left nothing to translate
+/// (`taken_away`): as long as the translation would have been kept ([`TRANSLATIONS`]), an edit
+/// back to text translates the original anew. An original the bot never translated has no mark.
+#[derive(Clone)]
+pub struct TakenAway(sqlite::Db);
+
+impl TakenAway {
+    /// Before the translation of `original` is taken away: its mark, in its room and with its
+    /// translation's time. Nothing for an original without a translation.
+    pub async fn mark(&self, original: &str) -> Result<()> {
+        let original = original.to_owned();
+        self.0
+            .run(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO taken_away (original_event_id, room_id, created_at)
+                     SELECT original_event_id, room_id, created_at FROM translations
+                     WHERE original_event_id = ?1",
+                    [&original],
+                )?;
+                tx.execute(
+                    "DELETE FROM taken_away WHERE created_at < ?1",
+                    [now_secs() - TRANSLATIONS_MAX_AGE_SECS],
+                )?;
+                tx.execute(
+                    "DELETE FROM taken_away WHERE rowid NOT IN (
+                         SELECT rowid FROM taken_away ORDER BY created_at DESC, rowid DESC
+                         LIMIT ?1)",
+                    [TRANSLATIONS_ROW_CAP as i64],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Whether the translation of `original` in `room` was taken away, and not longer ago than
+    /// a translation is kept.
+    pub async fn is_in(&self, original: &str, room: &str) -> Result<bool> {
+        let (original, room) = (original.to_owned(), room.to_owned());
+        self.0
+            .run(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM taken_away
+                     WHERE original_event_id = ?1 AND room_id = ?2 AND created_at >= ?3)",
+                    params![original, room, now_secs() - TRANSLATIONS_MAX_AGE_SECS],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+    }
+
+    /// `original` has a translation again, or is gone.
+    pub async fn forget(&self, original: &str) -> Result<()> {
+        let original = original.to_owned();
+        self.0
+            .run(move |conn| {
+                conn.execute(
+                    "DELETE FROM taken_away WHERE original_event_id = ?1",
+                    [original],
+                )?;
+                Ok(())
             })
             .await
     }
@@ -312,5 +399,66 @@ mod tests {
         let found = db.find_outcome("$ev:example.org").await.unwrap().unwrap();
         assert_eq!(found.decision, "translate");
         assert_eq!(found.reason, None);
+    }
+
+    #[tokio::test]
+    async fn a_mark_is_the_translations_room_and_time_and_lasts_as_long_as_it_would() {
+        let db = Db::open_in_memory().unwrap();
+        let ledger = ledger(&db);
+        let taken = db.taken_away();
+        let room =
+            <&mxbot_common::matrix_sdk::ruma::RoomId>::try_from("!room:example.org").unwrap();
+        // no translation, no mark
+        taken.mark("$never:example.org").await.unwrap();
+        assert!(!taken
+            .is_in("$never:example.org", room.as_str())
+            .await
+            .unwrap());
+
+        ledger
+            .record("$a:example.org", room, "", eid("$bot:example.org"))
+            .await
+            .unwrap();
+        taken.mark("$a:example.org").await.unwrap();
+        assert!(taken.is_in("$a:example.org", room.as_str()).await.unwrap());
+        assert!(!taken
+            .is_in("$a:example.org", "!elsewhere:example.org")
+            .await
+            .unwrap());
+        let row: (String, i64, i64) =
+            db.0.with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT t.room_id, t.created_at, a.created_at
+                     FROM taken_away t JOIN translations a USING (original_event_id)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(row.0, room.as_str());
+        assert_eq!(row.1, row.2, "the translation's time");
+        taken.forget("$a:example.org").await.unwrap();
+        assert!(!taken.is_in("$a:example.org", room.as_str()).await.unwrap());
+
+        // past the age a translation is kept: not taken into account, and gone with the next
+        taken.mark("$a:example.org").await.unwrap();
+        db.0.with(|conn| {
+            Ok(conn.execute(
+                "UPDATE taken_away SET created_at = ?1",
+                params![now_secs() - TRANSLATIONS_MAX_AGE_SECS - 1],
+            )?)
+        })
+        .unwrap();
+        assert!(!taken.is_in("$a:example.org", room.as_str()).await.unwrap());
+        ledger
+            .record("$b:example.org", room, "", eid("$bot-b:example.org"))
+            .await
+            .unwrap();
+        taken.mark("$b:example.org").await.unwrap();
+        let marks: i64 = db
+            .0
+            .with(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM taken_away", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(marks, 1);
     }
 }

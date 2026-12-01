@@ -259,6 +259,20 @@ pub(crate) async fn handle_message_core(
         return CoreOutcome::Skipped;
     }
 
+    translate_message(&state, &room, &event, anew, started).await
+}
+
+/// Translate `event` as a new message and send the translation; `anew`: one of it may have been
+/// taken away before ([`Ledger::send_anew`]), and its mark goes once it has one again.
+async fn translate_message(
+    state: &BotState,
+    room: &Room,
+    event: &OriginalSyncRoomMessageEvent,
+    anew: bool,
+    started: Instant,
+) -> CoreOutcome {
+    let room_id = room.room_id().as_str().to_owned();
+    let sender = event.sender.as_str().to_owned();
     let (context, msgtype_label, text_source) = match media_caption_kind(&event.content.msgtype) {
         Some((kind, _)) => (kind, kind, "caption"),
         None => ("message", event.content.msgtype.msgtype(), "body"),
@@ -288,7 +302,7 @@ pub(crate) async fn handle_message_core(
 
     let translation = state.translation_for_room(&room_id);
     let pipeline = state.pipeline(&translation, context, &room_id, &sender, &event.event_id);
-    let result = match translate_source(&state, &pipeline, &source).await {
+    let result = match translate_source(state, &pipeline, &source).await {
         Ok(result) => result,
         Err(NotTranslated::Skipped(reason)) => return skip(reason),
         Err(NotTranslated::Failed(failure)) => {
@@ -301,7 +315,7 @@ pub(crate) async fn handle_message_core(
     let (plain_body, html_body) = build_translation_bodies(&result.lines);
     let message = make_translation_content(plain_body, html_body, translation.silent_messages);
     let in_thread = matches!(&event.content.relates_to, Some(Relation::Thread(_)));
-    let thread_root = resolve_thread_root(&event);
+    let thread_root = resolve_thread_root(event);
     if translation.reply_to_original && (translation.thread_replies || in_thread) {
         info!("thread_root={} for event={}", thread_root, event.event_id);
     }
@@ -319,10 +333,10 @@ pub(crate) async fn handle_message_core(
     // stepped over
     let source = event.event_id.as_str();
     let send_result = if anew {
-        state.ledger.send_anew(&room, source, "", &message).await
+        state.ledger.send_anew(room, source, "", &message).await
     } else {
         let key = state.ledger.send_key(source, "");
-        send::post(&room, &message, &key).await.map_err(Into::into)
+        send::post(room, &message, &key).await.map_err(Into::into)
     };
     record_translated(
         &state.stats,
@@ -338,7 +352,14 @@ pub(crate) async fn handle_message_core(
     );
     match send_result {
         Ok(bot_event_id) => {
-            record_translation(&state, &event.event_id, &bot_event_id, &room_id).await;
+            record_translation(state, &event.event_id, &bot_event_id, &room_id).await;
+            if anew {
+                if let Err(e) = state.taken_away.forget(source).await {
+                    warn!(
+                        "Failed to let go that the translation of {source} was taken away: {e:#}"
+                    );
+                }
+            }
             CoreOutcome::Translated
         }
         Err(e) => {
@@ -369,6 +390,10 @@ pub(crate) async fn translation_of(
 /// message the bot translated, redacts the bot's translation too.
 pub(crate) async fn handle_redaction(state: BotState, room: &RoomId, redacted_id: OwnedEventId) {
     let _hold = state.ledger.hold(redacted_id.as_str()).await;
+    // an original that is gone is not translated anew by an edit
+    if let Err(e) = state.taken_away.forget(redacted_id.as_str()).await {
+        warn!("Failed to let go that the translation of {redacted_id} was taken away: {e:#}");
+    }
     // an original of this room is handled before its redaction (the room's lane)
     let bot_event_id = match translation_of(&state.ledger, &redacted_id).await {
         Ok(id) => id,
@@ -392,12 +417,12 @@ pub(crate) async fn handle_redaction(state: BotState, room: &RoomId, redacted_id
 /// Redacts the bot's translation of `original_event_id` in `room` (the original's: a redaction
 /// or an edit elsewhere names no translation of it) and forgets it (so a later redaction of the
 /// same event, e.g. a federation replay, is a no-op rather than a repeat redact attempt); one
-/// that could not be redacted is kept.
+/// that could not be redacted is kept. Whether it is gone.
 pub(crate) async fn redact_translation(
     state: &BotState,
     room: &RoomId,
     original_event_id: &OwnedEventId,
-) {
+) -> bool {
     match state
         .ledger
         .redact(
@@ -408,9 +433,15 @@ pub(crate) async fn redact_translation(
         )
         .await
     {
-        Ok(true) => {}
-        Ok(false) => warn!("Failed to redact the translation of {original_event_id}"),
-        Err(e) => warn!("Failed to forget the translation of {original_event_id}: {e}"),
+        Ok(true) => true,
+        Ok(false) => {
+            warn!("Failed to redact the translation of {original_event_id}");
+            false
+        }
+        Err(e) => {
+            warn!("Failed to forget the translation of {original_event_id}: {e}");
+            false
+        }
     }
 }
 
@@ -475,6 +506,19 @@ pub(crate) async fn handle_edit(
         CoreOutcome::Skipped
     };
     let Some(bot_event_id) = bot_event_id else {
+        // its translation taken away by an earlier edit: this one is translated anew
+        match state
+            .taken_away
+            .is_in(original_event_id.as_str(), &room_id)
+            .await
+        {
+            Ok(true) => {
+                return translate_anew(state.clone(), room, sender, original_event_id, new_content)
+                    .await
+            }
+            Ok(false) => {}
+            Err(e) => warn!("Failed to look up whether {original_event_id} was taken away: {e:#}"),
+        }
         info!("Edit for unknown event {original_event_id}, no cached translation, ignoring");
         return skip(SkipReason::EditUnknownEvent);
     };
@@ -496,7 +540,16 @@ pub(crate) async fn handle_edit(
                      redacting translation {bot_event_id}",
                     reason.as_str()
                 );
-                redact_translation(&state, room.room_id(), &original_event_id).await;
+                // marked before it goes (the mark is the translation's row), let go if it stays
+                let taken = &state.taken_away;
+                if let Err(e) = taken.mark(original_event_id.as_str()).await {
+                    warn!("Failed to keep that the translation of {original_event_id} goes: {e:#}");
+                }
+                if !redact_translation(&state, room.room_id(), &original_event_id).await {
+                    if let Err(e) = taken.forget(original_event_id.as_str()).await {
+                        warn!("Failed to let go that the translation of {original_event_id} was taken away: {e:#}");
+                    }
+                }
             }
             return outcome;
         }
@@ -539,6 +592,49 @@ pub(crate) async fn handle_edit(
             CoreOutcome::Failed { retry_later: false }
         }
     }
+}
+
+/// An edit by its sender of `original`, whose translation an earlier edit took away: the
+/// original as it is now (its thread, `new_content`) is translated as a new message would be,
+/// over [`Ledger::send_anew`]. Like an edit, it is not tried again later.
+async fn translate_anew(
+    state: BotState,
+    room: Room,
+    sender: &str,
+    original: OwnedEventId,
+    new_content: RoomMessageEventContentWithoutRelation,
+) -> CoreOutcome {
+    let started = Instant::now();
+    let fetched = match room.event(&original, None).await {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            warn!("Could not fetch {original} to translate it anew: {e}");
+            return CoreOutcome::Failed { retry_later: false };
+        }
+    };
+    let mut event: OriginalSyncRoomMessageEvent = match fetched.raw().deserialize_as_unchecked() {
+        Ok(event) => event,
+        Err(e) => {
+            warn!("{original} is no message I can read to translate it anew: {e}");
+            return CoreOutcome::Skipped;
+        }
+    };
+    if event.sender.as_str() != sender {
+        info!("Edit of {original} by {sender}, not by its sender: not translated anew");
+        record_skip(
+            &state.stats,
+            &original,
+            room.room_id().as_str(),
+            Some(sender),
+            new_content.msgtype.msgtype(),
+            "edit",
+            SkipReason::EditUnknownEvent,
+        );
+        return CoreOutcome::Skipped;
+    }
+    info!("Translating {original} anew: an edit took its translation away, this one has text");
+    event.content.msgtype = new_content.msgtype;
+    translate_message(&state, &room, &event, true, started).await
 }
 
 /// When a message whose every target failed transiently or by the overall deadline (the

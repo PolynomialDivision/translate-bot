@@ -214,6 +214,16 @@ pub(crate) fn opened_by_the_image_before(path: &Path) {
     .unwrap();
 }
 
+/// What migration 2 adds.
+fn without_taken_away(
+    schema: Vec<(String, String, Option<String>)>,
+) -> Vec<(String, String, Option<String>)> {
+    schema
+        .into_iter()
+        .filter(|(_, name, _)| !name.contains("taken_away"))
+        .collect()
+}
+
 #[test]
 fn migration_1_keeps_a_database_of_the_image_before_and_makes_the_same_on_an_empty_one() {
     let dir = TempDir::new();
@@ -221,13 +231,19 @@ fn migration_1_keeps_a_database_of_the_image_before_and_makes_the_same_on_an_emp
     left_by_the_image_before(&path, db::now_secs());
     let before = schema(&path);
     drop(Db::open(&path).unwrap());
-    assert_eq!(schema(&path), before);
-    assert_eq!(applied_migrations(&path)[0], 1);
+    // migration 1 changes nothing, migration 2 adds its table
+    assert_eq!(without_taken_away(schema(&path)), before);
+    assert_eq!(
+        schema(&path).len() - before.len(),
+        3,
+        "taken_away, its index, its primary key"
+    );
+    assert_eq!(applied_migrations(&path), [1, 2]);
 
     let empty = dir.0.join("empty.sqlite3");
     drop(Db::open(&empty).unwrap());
     assert_eq!(schema(&empty), schema(&path));
-    assert_eq!(applied_migrations(&empty), applied_migrations(&path));
+    assert_eq!(applied_migrations(&empty), [1, 2]);
 }
 
 #[tokio::test]

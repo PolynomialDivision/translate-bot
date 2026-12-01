@@ -102,6 +102,8 @@ struct BotState {
     ledger: Translations,
     // Edits of translations when their original is edited.
     edits: Edits,
+    // Originals whose translation an edit took away: an edit back to text translates anew.
+    taken_away: db::TakenAway,
     // Each sender's last reliably detected language per room, for short messages.
     sender_languages: SenderLanguages,
 }
@@ -155,6 +157,7 @@ async fn main() -> Result<()> {
         stats: Arc::new(Stats::new(db.clone())),
         ledger: translations(&db),
         edits: Live::given("translation edits", bot.client.clone()),
+        taken_away: db.taken_away(),
         sender_languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     warn_about_backend_detection(&state.translation, &state.room_translations);

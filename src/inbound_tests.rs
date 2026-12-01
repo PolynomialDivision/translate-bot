@@ -43,6 +43,7 @@ struct Bench {
     state: BotState,
     inbound: mxbot_common::dispatch::Inbound,
     store: std::path::PathBuf,
+    db: Db,
 }
 
 impl Drop for Bench {
@@ -67,6 +68,18 @@ async fn translate_bot_started(clock: impl Fn() -> SystemTime + Send + Sync + 's
 
 /// [`translate_bot_started`] on the database `db`.
 async fn translate_bot_on(db: Db, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Bench {
+    translate_bot_configured(db, clock, TRANSLATION).await
+}
+
+/// The bench's `[translation]`: German and English, every detection taken.
+const TRANSLATION: &str = "langs = [\"de\", \"en\"]\nmin_confidence = 0.0\nmax_attempts = 1";
+
+/// [`translate_bot_on`] with `translation` as its `[translation]`.
+async fn translate_bot_configured(
+    db: Db,
+    clock: impl Fn() -> SystemTime + Send + Sync + 'static,
+    translation: &str,
+) -> Bench {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("translate-inbound-{}", TransactionId::new()));
     let bot = server
@@ -87,8 +100,7 @@ async fn translate_bot_on(db: Db, clock: impl Fn() -> SystemTime + Send + Sync +
         .respond_with(echo.clone())
         .mount(&backend)
         .await;
-    let translation: TranslationConfig =
-        toml::from_str("langs = [\"de\", \"en\"]\nmin_confidence = 0.0\nmax_attempts = 1").unwrap();
+    let translation: TranslationConfig = toml::from_str(translation).unwrap();
     let state = BotState {
         lt_url: backend.uri(),
         lt_api_key: None,
@@ -97,6 +109,7 @@ async fn translate_bot_on(db: Db, clock: impl Fn() -> SystemTime + Send + Sync +
         room_translations: HashMap::new(),
         http: reqwest::Client::new(),
         edits: Live::given("translation edits", bot.client.clone()),
+        taken_away: db.taken_away(),
         bot,
         inflight: Arc::new(Semaphore::new(8)),
         stats: Arc::new(Stats::new(db.clone())),
@@ -111,10 +124,29 @@ async fn translate_bot_on(db: Db, clock: impl Fn() -> SystemTime + Send + Sync +
         state,
         inbound,
         store,
+        db,
     }
 }
 
 impl Bench {
+    /// The bot started again on `db` with `translation` as its `[translation]`, on the same
+    /// homeserver and account.
+    async fn restarted(mut self, db: Db, translation: &str) -> Bench {
+        self.inbound.abort();
+        let client = self.state.bot.client.clone();
+        self.state = BotState {
+            translation: toml::from_str(translation).unwrap(),
+            stats: Arc::new(Stats::new(db.clone())),
+            ledger: translations(&db),
+            edits: Live::given("translation edits", client),
+            taken_away: db.taken_away(),
+            ..self.state.clone()
+        };
+        self.inbound = inbound(&self.state).start().await.unwrap();
+        self.db = db;
+        self
+    }
+
     /// `events` in the room, one sync, handled.
     async fn deliver(&self, events: Vec<Raw<AnySyncTimelineEvent>>) {
         deliver(
@@ -967,8 +999,109 @@ async fn a_restart_between_sending_a_translation_anew_and_keeping_it_makes_no_se
     assert_eq!(bench.translation_of("$de").await, again);
 }
 
+/// What the server made of the bot's sends after the first `n`, described: a transaction sent
+/// again (the server answers with the event it made the first time) counts once.
+async fn made_after(bench: &Bench, n: usize) -> Vec<(String, String, String)> {
+    let requests = bench
+        .server
+        .server()
+        .server()
+        .received_requests()
+        .await
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    // in the order of `sent`: its sends and redactions
+    let made: Vec<Sent> = requests
+        .iter()
+        .filter(|r| {
+            r.method.as_str() == "PUT"
+                && (r.url.path().contains("/send/") || r.url.path().contains("/redact/"))
+        })
+        .zip(bench.sent().await)
+        .filter(|(request, _)| seen.insert(request.url.path().to_owned()))
+        .map(|(_, sent)| sent)
+        .collect();
+    described(&made)[n..].to_vec()
+}
+
 #[tokio::test]
-async fn a_translation_taken_away_by_an_edit_is_not_made_anew_by_a_later_edit() {
+async fn a_translation_taken_away_by_an_edit_is_made_anew_once_by_an_edit_back_to_text() {
+    let (bench, first) = translation_taken_away().await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    // a new translation of the edited text, in the original's thread, as a new message
+    assert_eq!(
+        made_after(&bench, 2).await,
+        [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]
+    );
+    let again = bench.translation_of("$de").await;
+    assert_ne!(again, first, "the translation taken away is no translation");
+    let shown = bench
+        .state
+        .bot
+        .client
+        .get_room(room(ROOM))
+        .unwrap()
+        .event(
+            <&mxbot_common::matrix_sdk::ruma::EventId>::try_from(again.as_str()).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let shown: Value = shown.raw().deserialize_as_unchecked().unwrap();
+    assert!(shown["unsigned"]["redacted_because"].is_null(), "{shown}");
+
+    // the same edit once more is no second translation, a later edit edits this one
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-later",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN),
+        )])
+        .await;
+    assert_eq!(
+        made_after(&bench, 3).await,
+        [line(&format!("* 🇬🇧 [en] {GERMAN}"), "m.replace", &again)]
+    );
+}
+
+/// `$de` translated and the translation taken away by an edit, then the bot restarted on the same
+/// database with `translation` as its `[translation]`; the server answers `/event` for `$de` and
+/// for what the bot sent.
+async fn taken_away_then_restarted(translation: &str) -> (Bench, crate::stored_db_tests::TempDir) {
+    let dir = crate::stored_db_tests::TempDir::new();
+    let path = dir.0.join("translate-bot.sqlite3");
+    let bench = translate_bot_on(Db::open(&path).unwrap(), SystemTime::now).await;
+    bench.server.serves_what_it_made().await;
+    serves_event(&bench, "$de", german("$de")).await;
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$emptied",
+            RoomMessageEventContentWithoutRelation::text_plain(" "),
+        )])
+        .await;
+    assert_eq!(made_after(&bench, 1).await[0].0, "redact");
+    let bench = bench.restarted(Db::open(&path).unwrap(), translation).await;
+    (bench, dir)
+}
+
+#[tokio::test]
+async fn a_restart_between_translating_an_edit_back_anew_and_keeping_it_makes_no_second_one() {
     let (bench, _) = translation_taken_away().await;
     bench
         .deliver(vec![edit_of_de(
@@ -976,6 +1109,163 @@ async fn a_translation_taken_away_by_an_edit_is_not_made_anew_by_a_later_edit() 
             RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
         )])
         .await;
-    // as before the ledger: an edit of a message without a translation is not translated
-    assert_eq!(bench.sent().await.len(), 2);
+    let again = bench.translation_of("$de").await;
+    // as if the bot stopped after the send, before it kept the translation and let the mark go
+    bench.state.ledger.forget("$de").await.unwrap();
+    bench
+        .db
+        .common()
+        .with(|conn| {
+            Ok(conn.execute(
+                "INSERT INTO taken_away VALUES ('$de', ?1, ?2)",
+                rusqlite::params![ROOM, crate::db::now_secs()],
+            )?)
+        })
+        .unwrap();
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again-after-the-restart",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert_eq!(made_after(&bench, 3).await, []);
+    assert_eq!(bench.translation_of("$de").await, again);
+}
+
+#[tokio::test]
+async fn an_edit_of_a_message_never_translated_is_not_translated() {
+    let bench = translate_bot().await;
+    bench.server.serves_what_it_made().await;
+    let mut blank = german("$blank");
+    blank["content"]["body"] = json!(" ");
+    serves_event(&bench, "$blank", blank).await;
+    let alice = from(ALICE);
+    bench
+        .deliver(vec![alice
+            .text_msg(" ")
+            .event_id(event_id!("$blank"))
+            .into_raw_sync()])
+        .await;
+    bench
+        .deliver(vec![alice
+            .text_msg(format!("* {GERMAN}"))
+            .edit(
+                event_id!("$blank"),
+                RoomMessageEventContentWithoutRelation::text_plain(GERMAN),
+            )
+            .event_id(event_id!("$text-now"))
+            .into_raw_sync()])
+        .await;
+    assert_eq!(made_after(&bench, 0).await, []);
+}
+
+#[tokio::test]
+async fn an_edit_back_elsewhere_by_another_or_too_late_is_not_translated() {
+    const OTHER: &str = "!other:example.org";
+    let (bench, _) = translation_taken_away().await;
+    bench.server.join(&bench.state.bot, room(OTHER)).await;
+    // in another room, naming the original
+    deliver(
+        bench.server.server(),
+        &bench.state.bot.client,
+        &bench.inbound,
+        room(OTHER),
+        vec![events(room(OTHER), &UserId::parse(ALICE).unwrap())
+            .text_msg(format!("* {GERMAN_EDITED}"))
+            .edit(
+                event_id!("$de"),
+                RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+            )
+            .event_id(event_id!("$edit-elsewhere"))
+            .into_raw_sync()],
+    )
+    .await;
+    // by someone else than its sender
+    bench
+        .deliver(vec![from("@bob:example.org")
+            .text_msg(format!("* {GERMAN_EDITED}"))
+            .edit(
+                event_id!("$de"),
+                RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+            )
+            .event_id(event_id!("$edit-by-bob"))
+            .into_raw_sync()])
+        .await;
+    // reaching the bot two days after it was sent
+    bench
+        .deliver(vec![from(ALICE)
+            .server_ts(u64::from(MilliSecondsSinceUnixEpoch::now().0) - 2 * 24 * 3600 * 1000)
+            .text_msg(format!("* {GERMAN_EDITED}"))
+            .edit(
+                event_id!("$de"),
+                RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+            )
+            .event_id(event_id!("$edit-of-old"))
+            .into_raw_sync()])
+        .await;
+    assert_eq!(made_after(&bench, 2).await, []);
+
+    // an edit back by its sender, here and now, is translated
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert_eq!(
+        made_after(&bench, 2).await,
+        [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]
+    );
+}
+
+#[tokio::test]
+async fn a_redacted_original_is_not_translated_anew_by_an_edit() {
+    let (bench, _) = translation_taken_away().await;
+    bench
+        .deliver(vec![from(ALICE)
+            .redaction(event_id!("$de"))
+            .event_id(event_id!("$gone"))
+            .into_raw_sync()])
+        .await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$text-again",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert_eq!(made_after(&bench, 2).await, []);
+}
+
+#[tokio::test]
+async fn a_translation_taken_away_before_restarts_is_made_anew_after_them_by_the_config_then() {
+    let (bench, dir) = taken_away_then_restarted(&format!(
+        "{TRANSLATION}\nignore_users = [\"@alice:example.org\"]"
+    ))
+    .await;
+    let path = dir.0.join("translate-bot.sqlite3");
+    let edit_back = |id: &str| {
+        edit_of_de(
+            id,
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )
+    };
+    // Alice ignored since the restart: her edit back is not translated
+    bench.deliver(vec![edit_back("$text-ignored")]).await;
+    assert_eq!(made_after(&bench, 2).await, []);
+    // German the only language since the next: nothing to translate it into
+    let bench = bench
+        .restarted(
+            Db::open(&path).unwrap(),
+            "langs = [\"de\"]\nmin_confidence = 0.0\nmax_attempts = 1",
+        )
+        .await;
+    bench.deliver(vec![edit_back("$text-german-only")]).await;
+    assert_eq!(made_after(&bench, 2).await, []);
+    // and as before again: translated anew, once
+    let bench = bench.restarted(Db::open(&path).unwrap(), TRANSLATION).await;
+    bench.deliver(vec![edit_back("$text-again")]).await;
+    assert_eq!(
+        made_after(&bench, 2).await,
+        [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]
+    );
 }
