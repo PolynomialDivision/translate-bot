@@ -33,8 +33,3 @@ mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", fea
 toml = "1"
 # Paused time for the late-retry tests.
 tokio = { version = "1", features = ["test-util"] }
-
-# A panic anywhere ends the bot and Docker restarts it, as a supervised task
-# that ends does (mxbot_common::supervise).
-[profile.release]
-panic = "abort"
