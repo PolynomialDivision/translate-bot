@@ -389,6 +389,7 @@ fn error_classification_retries_only_transient_failures() {
     assert!(!TranslationError::new(TranslationErrorKind::HttpStatus(400), "bad").is_transient());
     assert!(!TranslationError::new(TranslationErrorKind::ResponseParse, "bad json").is_transient());
     assert!(!TranslationError::new(TranslationErrorKind::Rejected, "guard").is_transient());
+    assert!(!TranslationError::from(Lost).is_transient());
 }
 
 #[test]
@@ -2072,6 +2073,20 @@ fn length_checks_count_a_placeholder_not_the_long_url() {
         &segments
     )
     .is_err());
+}
+
+#[test]
+fn a_lost_placeholder_is_told_apart_from_other_rejections() {
+    let kind = |translated: &str| {
+        build_line("en", "schau mal", translated, TextFormat::Text, &[])
+            .unwrap_err()
+            .kind
+    };
+    assert_eq!(kind("look @@1@@"), TranslationErrorKind::LostPlaceholder);
+    assert_eq!(kind("<|end|> look"), TranslationErrorKind::Rejected);
+    assert_eq!(kind(" "), TranslationErrorKind::Empty);
+    // The same class in the log and the status file.
+    assert_eq!(TranslationError::from(Lost).class(), "validation_rejected");
 }
 
 // ── Safe output (B4) ─────────────────────────────────────────────────────

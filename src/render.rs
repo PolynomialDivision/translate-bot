@@ -231,12 +231,7 @@ pub(crate) fn build_line(
             reason,
         ));
     }
-    let restored = restore(translated, sent, format, segments).map_err(|Lost| {
-        TranslationError::new(
-            TranslationErrorKind::Rejected,
-            "translation lost a placeholder",
-        )
-    })?;
+    let restored = restore(translated, sent, format, segments)?;
     Ok(TranslatedLine {
         target: target.to_owned(),
         plain: restored.plain,

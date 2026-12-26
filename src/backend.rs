@@ -40,6 +40,8 @@ pub(crate) enum TranslationErrorKind {
     ResponseParse,
     Empty,
     Rejected,
+    /// Rejected because a placeholder is missing or repeated.
+    LostPlaceholder,
     OverallTimeout,
 }
 
@@ -74,6 +76,7 @@ impl TranslationError {
             TranslationErrorKind::ResponseParse
             | TranslationErrorKind::Empty
             | TranslationErrorKind::Rejected
+            | TranslationErrorKind::LostPlaceholder
             | TranslationErrorKind::OverallTimeout => false,
         }
     }
@@ -86,9 +89,20 @@ impl TranslationError {
             TranslationErrorKind::BackendBusy => "backend_busy",
             TranslationErrorKind::ResponseParse => "response_parse_error",
             TranslationErrorKind::Empty => "empty_response",
-            TranslationErrorKind::Rejected => "validation_rejected",
+            TranslationErrorKind::Rejected | TranslationErrorKind::LostPlaceholder => {
+                "validation_rejected"
+            }
             TranslationErrorKind::OverallTimeout => "overall_timeout",
         }
+    }
+}
+
+impl From<Lost> for TranslationError {
+    fn from(Lost: Lost) -> Self {
+        Self::new(
+            TranslationErrorKind::LostPlaceholder,
+            "translation lost a placeholder",
+        )
     }
 }
 
