@@ -436,6 +436,59 @@ async fn a_message_the_backend_failed_is_translated_five_minutes_later_also_afte
     );
 }
 
+/// The author corrects the message while the backend is down: the edit finds no translation
+/// to edit, and the try five minutes later translates the message as it reads then, not as it
+/// was first sent.
+#[tokio::test]
+async fn a_message_edited_while_it_waited_for_the_backend_is_translated_as_it_reads_now() {
+    mxbot_common::testing::quick_retries();
+    let bench = translate_bot().await;
+    bench.backend_down.store(true, Ordering::SeqCst);
+    bench
+        .deliver(vec![from(ALICE)
+            .text_msg(GERMAN)
+            .event_id(event_id!("$de"))
+            .into_raw_sync()])
+        .await;
+    bench
+        .deliver(vec![edit_of_de(
+            "$edit",
+            RoomMessageEventContentWithoutRelation::text_plain(GERMAN_EDITED),
+        )])
+        .await;
+    assert!(bench.sent().await.is_empty());
+
+    bench.backend_down.store(false, Ordering::SeqCst);
+    serves_event(&bench, "$de", german("$de")).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"/relations/[^/]+/m\.replace",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"chunk": [{
+                "type": "m.room.message",
+                "event_id": "$edit",
+                "room_id": ROOM,
+                "sender": ALICE,
+                "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+                "content": {
+                    "msgtype": "m.text",
+                    "body": format!("* {GERMAN_EDITED}"),
+                    "m.new_content": {"msgtype": "m.text", "body": GERMAN_EDITED},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$de"},
+                },
+            }]})),
+        )
+        .mount(bench.server.server().server())
+        .await;
+    later(&bench, 6).await;
+    assert_eq!(
+        described(&bench.sent().await),
+        [line(&format!("🇬🇧 [en] {GERMAN_EDITED}"), "m.thread", "$de")]
+    );
+    assert!(!bench.translation_of("$de").await.is_empty());
+}
+
 /// The server answers `/event` for `id` with `event` (sent now unless it says).
 async fn serves_event(bench: &Bench, id: &str, event: Value) {
     let escaped = regex_lite_escape(id.trim_start_matches('$'));

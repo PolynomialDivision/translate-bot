@@ -113,7 +113,7 @@ pub(crate) async fn handle_message(state: BotState, event: Event) -> dispatch::O
 }
 
 async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> dispatch::Outcome {
-    let Some(message) = event.message_event() else {
+    let Some(mut message) = event.message_event() else {
         return dispatch::Outcome::Done;
     };
     debug!(
@@ -129,6 +129,9 @@ async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> disp
         state.stats.late_retries.fetch_add(1, Ordering::Relaxed);
     }
     let _permit = Arc::clone(&state.inflight).acquire_owned().await;
+    if late {
+        as_it_reads_now(&event, &mut message).await;
+    }
     // asked for once more (`!translate retry`): its translation may have been taken away
     let anew = event.origin == Origin::Requested;
     let outcome = handle_message_core(state.clone(), event.room.clone(), message, call, anew).await;
@@ -144,6 +147,32 @@ async fn handle_event(state: BotState, event: Event, call: Option<Call>) -> disp
         }
         CoreOutcome::AskAgain => dispatch::Outcome::RetryIn(mxbot_common::private::ASK_AGAIN),
         _ => dispatch::Outcome::Done,
+    }
+}
+
+/// `message` as it reads now, for one that waited for its turn (a try that failed, a key that
+/// came late). An edit that came meanwhile found no translation to edit and was passed over
+/// ([`SkipReason::EditUnknownEvent`]); without this the text its sender corrected since was
+/// translated as it was first sent. The newest edit by its sender is taken; edits that cannot
+/// be read leave it as it was sent.
+async fn as_it_reads_now(event: &Event, message: &mut OriginalSyncRoomMessageEvent) {
+    if matches!(message.content.relates_to, Some(Relation::Replacement(_))) {
+        return;
+    }
+    match dispatch::edits(&event.room, &event.event_id, &event.sender).await {
+        Ok(edits) => {
+            if let Some(newest) = edits.into_iter().next() {
+                info!(
+                    "{} was edited while it waited ({}): translating it as it reads now",
+                    event.event_id, newest.event
+                );
+                message.content.msgtype = newest.edit.new_content.msgtype;
+            }
+        }
+        Err(e) => warn!(
+            "The edits of {} could not be read, translating it as it was sent: {e}",
+            event.event_id
+        ),
     }
 }
 
