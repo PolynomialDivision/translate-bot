@@ -2763,3 +2763,171 @@ fn a_translated_text_is_shown_as_it_is_and_mentions_nobody() {
     assert!(!html.contains("<a ") && !html.contains("<b>"), "{html}");
     assert_eq!(json["m.mentions"], serde_json::json!({}));
 }
+
+/// A formatted body nested ten thousand deep fits into an event. The functions that read a
+/// message's HTML recurse per level: such a body overflowed the stack and ended the process
+/// (on the runtime's 2 MiB stacks, as here). It is not read as HTML any more.
+#[test]
+fn a_body_nested_too_deep_to_read_is_translated_from_its_text() {
+    use matrix_sdk::ruma::events::room::message::{MessageType, TextMessageEventContent};
+    use mxbot_common::format::MAX_HTML_DEPTH;
+    let read = |html: String| {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let content = TextMessageEventContent::html("Hallo zusammen", html);
+                let source = source_content(&MessageType::Text(content)).unwrap();
+                let (protected, _) = protect(&source);
+                (source.html.is_some(), protected.plain)
+            })
+            .unwrap()
+            .join()
+            .expect("read without ending the thread")
+    };
+    let too_deep = [
+        "<div>".repeat(10_000),
+        "<I>".repeat(21_000),
+        "<blockquote>".repeat(5_000),
+        // an end tag the parser does not see, or ignores, closes nothing
+        "<div><!--</div>-->".repeat(3_500),
+        "<div><br title=\"</div>\">".repeat(2_500),
+        "<div></x>".repeat(7_000),
+    ];
+    for nested in too_deep {
+        let html = nested + "Hallo zusammen";
+        assert!(html.len() < 65_000, "fits into an event");
+        let start = html[..12].to_owned();
+        assert_eq!(read(html), (false, "Hallo zusammen".to_owned()), "{start}");
+    }
+
+    // what a client writes is read as before: a deep quote, a long list, line breaks, and
+    // the deepest that passes with the levels the parser adds to a table
+    let readable = [
+        "<blockquote>".repeat(MAX_HTML_DEPTH - 1) + "<b>Hallo</b> zusammen",
+        "<p>Hallo zusammen</p>".to_owned() + "<ul><li><b>a</b></li></ul>".repeat(2_000).as_str(),
+        "<br>".repeat(5_000) + "Hallo zusammen",
+        "<table><td>".repeat(MAX_HTML_DEPTH / 2) + "Hallo zusammen",
+    ];
+    for html in readable {
+        let start = html[..12].to_owned();
+        let (as_html, plain) = read(html);
+        assert!(as_html, "{start}");
+        assert!(plain.starts_with("Hallo zusammen"), "{start}");
+    }
+
+    // the backend's answer is held to the same limit
+    let runaway = "<div>".repeat(10_000) + "Hello everyone";
+    let error = build_line("en", "Hallo zusammen", &runaway, TextFormat::Html, &[]).unwrap_err();
+    assert_eq!(error.kind, TranslationErrorKind::Rejected);
+}
+
+/// How deep the elements of `html` nest in the tree the parser builds, walked by hand.
+fn parsed_depth(html: &str) -> usize {
+    use ruma_html::{Html, NodeRef};
+    let parsed = Html::parse(html);
+    let mut deepest = 0;
+    let mut pending: Vec<(NodeRef, usize)> = parsed.children().map(|node| (node, 1)).collect();
+    while let Some((node, depth)) = pending.pop() {
+        if node.as_element().is_some() {
+            deepest = deepest.max(depth);
+        }
+        pending.extend(node.children().map(|child| (child, depth + 1)));
+    }
+    deepest
+}
+
+/// The limit of `format::html_nests_too_deep` is counted in the text, the stack is spent on
+/// the tree the parser builds from it: that tree is never deeper than twice the count, plus an
+/// element without content. Tried on what makes a parser read on its own way (tables,
+/// formatting it reopens, comments, quotes, text-only and foreign elements): every short run
+/// of such pieces, repeated (what one run hides from the count, eight of them nest), and
+/// random soup of them. `HTML_DEPTH_RUN=3` tries every run of three (some ten seconds).
+#[test]
+fn the_parsers_tree_is_never_deeper_than_twice_the_bound() {
+    use mxbot_common::format::html_depth_bound;
+    const PIECES: [&str; 43] = [
+        "<!--</div>-->",
+        "<br a=\"</div>\">",
+        "<textarea></div></textarea>",
+        "<div>",
+        "</div>",
+        "<b>",
+        "</b>",
+        "<p>",
+        "<li>",
+        "<table>",
+        "</table>",
+        "<td>",
+        "</td>",
+        "<a href=\"x\">",
+        "</a>",
+        "<br>",
+        "<select>",
+        "<svg>",
+        "<title>",
+        "</title>",
+        "<textarea>",
+        "</textarea>",
+        "<script>",
+        "</script>",
+        "<template>",
+        "<!--",
+        "-->",
+        "<!",
+        "<?",
+        "</ ",
+        ">",
+        "\"",
+        "'",
+        "=",
+        " a=\"",
+        "<br a=",
+        "<div a",
+        "<![CDATA[",
+        "]]>",
+        "/>",
+        " ",
+        "x",
+        "<",
+    ];
+    let check = |html: &str| {
+        let (bound, parsed) = (html_depth_bound(html), parsed_depth(html));
+        assert!(
+            parsed <= 2 * bound + 1,
+            "{parsed} deep, counted {bound}: {html}"
+        );
+    };
+    let from_env = |name: &str, default: usize| -> usize {
+        let set = std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok());
+        set.unwrap_or(default)
+    };
+
+    // every run of up to two pieces, eight times over
+    let longest = from_env("HTML_DEPTH_RUN", 2) as u32;
+    for length in 1..=longest {
+        for mut run in 0..PIECES.len().pow(length) {
+            let mut unit = String::new();
+            for _ in 0..length {
+                unit.push_str(PIECES[run % PIECES.len()]);
+                run /= PIECES.len();
+            }
+            check(&unit.repeat(8));
+        }
+    }
+
+    // random soup, the same in every run (a small generator of its own: xorshift)
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for _ in 0..from_env("HTML_DEPTH_CASES", 5_000) {
+        let pieces = 1 + next(60);
+        let html: String = (0..pieces).map(|_| PIECES[next(PIECES.len())]).collect();
+        check(&html);
+    }
+}

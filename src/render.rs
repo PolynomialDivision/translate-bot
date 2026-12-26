@@ -235,6 +235,12 @@ pub(crate) fn build_line(
     segments: &[Segment],
 ) -> Result<TranslatedLine, TranslationError> {
     let translated = translated.trim();
+    if format == TextFormat::Html && mxbot_common::format::html_nests_too_deep(translated) {
+        return Err(TranslationError::new(
+            TranslationErrorKind::Rejected,
+            "translation nests its HTML too deep to read",
+        ));
+    }
     let (source_plain, translated_plain) = match format {
         TextFormat::Html => (html_to_plain(sent), html_to_plain(translated)),
         TextFormat::Text => (sent.to_owned(), translated.to_owned()),

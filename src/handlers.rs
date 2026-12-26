@@ -41,9 +41,14 @@ fn formatted_caption(msgtype: &MessageType) -> Option<&FormattedBody> {
     }
 }
 
+/// A message's HTML, if it has one that can be read. One nested deeper than a client writes
+/// (`format::html_nests_too_deep`) is passed over, and the message is translated from its text: the
+/// functions that read the HTML here go as deep as it nests, and a body nested ten thousand
+/// deep, which fits into an event, overflowed the stack and ended the process.
 fn html_body(formatted: Option<&FormattedBody>) -> Option<String> {
     formatted
         .filter(|f| f.format == MessageFormat::Html)
+        .filter(|f| !mxbot_common::format::html_nests_too_deep(&f.body))
         .map(|f| f.body.clone())
 }
 
