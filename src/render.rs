@@ -205,6 +205,26 @@ fn push_plain(node: &NodeRef, out: &mut String) {
 /// and the blank lines after them) is removed; a blockquote later in the message stays.
 pub(crate) use mxbot_common::format::strip_reply_fallback;
 
+/// Refuses an answer that is empty, runaway or shows the model's control tokens.
+pub(crate) fn check_answer(
+    source_plain: &str,
+    translated_plain: &str,
+) -> Result<(), TranslationError> {
+    if translated_plain.is_empty() {
+        return Err(TranslationError::new(
+            TranslationErrorKind::Empty,
+            "translation produced empty text",
+        ));
+    }
+    match translation_rejection_reason(source_plain, translated_plain) {
+        Some(reason) => Err(TranslationError::new(
+            TranslationErrorKind::Rejected,
+            reason,
+        )),
+        None => Ok(()),
+    }
+}
+
 /// One target's line from the backend's answer to `sent` (in `format`, with placeholders): checked
 /// for emptiness, runaway output and lost placeholders, then restored.
 pub(crate) fn build_line(
@@ -219,18 +239,7 @@ pub(crate) fn build_line(
         TextFormat::Html => (html_to_plain(sent), html_to_plain(translated)),
         TextFormat::Text => (sent.to_owned(), translated.to_owned()),
     };
-    if translated_plain.is_empty() {
-        return Err(TranslationError::new(
-            TranslationErrorKind::Empty,
-            "translation produced empty text",
-        ));
-    }
-    if let Some(reason) = translation_rejection_reason(&source_plain, &translated_plain) {
-        return Err(TranslationError::new(
-            TranslationErrorKind::Rejected,
-            reason,
-        ));
-    }
+    check_answer(&source_plain, &translated_plain)?;
     let restored = restore(translated, sent, format, segments)?;
     Ok(TranslatedLine {
         target: target.to_owned(),

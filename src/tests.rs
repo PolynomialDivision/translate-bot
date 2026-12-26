@@ -2045,6 +2045,280 @@ async fn a_lost_placeholder_is_retried_as_plain_text_then_fails_the_target() {
 }
 
 #[test]
+fn peeling_takes_the_placeholders_off_the_ends() {
+    // (text, lead, inner, trail)
+    for (text, lead, inner, trail) in [
+        ("@@1@@ can you come?", "@@1@@ ", "can you come?", ""),
+        ("@@1@@, can you come?", "@@1@@, ", "can you come?", ""),
+        ("@@1@@: can you come?", "@@1@@: ", "can you come?", ""),
+        (" @@1@@ @@2@@ : come", " @@1@@ @@2@@ : ", "come", ""),
+        ("@@1@@, @@2@@,come", "@@1@@, @@2@@,", "come", ""),
+        ("have a look: @@1@@", "", "have a look:", " @@1@@"),
+        ("look\n@@1@@\n@@2@@ ", "", "look", "\n@@1@@\n@@2@@ "),
+        ("@@1@@ look @@2@@", "@@1@@ ", "look", " @@2@@"),
+        // Numbered from 1 again, the same number the same way, `@@1@@` apart from `@@11@@`.
+        (
+            "@@1@@ and @@2@@ are you joining?",
+            "@@1@@ ",
+            "and @@1@@ are you joining?",
+            "",
+        ),
+        (
+            "@@1@@ take @@3@@, @@1@@ or @@3@@ now @@2@@",
+            "@@1@@ ",
+            "take @@1@@, @@2@@ or @@1@@ now",
+            " @@2@@",
+        ),
+        (
+            "@@2@@ both @@11@@ and @@1@@ work",
+            "@@2@@ ",
+            "both @@1@@ and @@2@@ work",
+            "",
+        ),
+        // No placeholder at the very end: the full stop stays with the text.
+        ("@@1@@ see @@2@@.", "@@1@@ ", "see @@1@@.", ""),
+    ] {
+        let peeled = peel(text).unwrap_or_else(|| panic!("not peeled: {text}"));
+        assert_eq!(
+            (peeled.lead, peeled.inner.as_str(), peeled.trail),
+            (lead, inner, trail),
+            "{text}"
+        );
+        // What comes back unchanged is the text itself, whatever space the backend adds.
+        assert_eq!(peeled.put_back(&peeled.inner).unwrap(), text);
+        let spaced = format!("\n {} ", peeled.inner);
+        assert_eq!(peeled.put_back(&spaced).unwrap(), text);
+    }
+}
+
+#[test]
+fn a_text_with_nothing_to_peel_or_nothing_inside_is_not_peeled() {
+    for text in [
+        "",
+        "can you come?",
+        "hello @@1@@, can you come?",
+        "@@x@@ can you come?",
+        "@@1@@",
+        " @@1@@, @@2@@: @@3@@ ",
+        "@@1@@ 12:30 👍 @@2@@",
+        "@@1@@ + @@2@@ = @@3@@!",
+    ] {
+        assert_eq!(peel(text), None, "{text}");
+    }
+}
+
+#[test]
+fn a_peeled_translation_gets_its_own_numbers_and_ends_back() {
+    let peeled = peel("@@2@@: bring @@11@@ and @@1@@ to @@3@@, @@11@@ first\n@@4@@").unwrap();
+    assert_eq!(peeled.inner, "bring @@1@@ and @@2@@ to @@3@@, @@1@@ first");
+    // In another order, as a translation may have them.
+    assert_eq!(
+        peeled.put_back("@@1@@ zuerst: @@2@@ und @@1@@ zu @@3@@ bringen"),
+        Ok("@@2@@: @@11@@ zuerst: @@1@@ und @@11@@ zu @@3@@ bringen\n@@4@@".to_owned())
+    );
+    for lost in [
+        "@@1@@ zuerst: @@2@@ zu @@3@@ bringen",
+        "@@1@@ zuerst: @@2@@ und @@1@@ zu @@3@@ @@3@@ bringen",
+        "@@1@@ zuerst: @@2@@ und @@11@@ zu @@3@@ bringen",
+        "@@1@@ zuerst: @@2@@ und @@1@@ zu @@3@@ bringen @@4@@",
+        "",
+    ] {
+        assert_eq!(peeled.put_back(lost), Err(Lost), "{lost}");
+    }
+}
+
+/// Loses the placeholder a text starts with, as the production model does.
+fn losing_a_leading_placeholder(text: &str, target: &str) -> String {
+    let text = text.strip_prefix("<p>").unwrap_or(text);
+    match text.strip_prefix("@@1@@") {
+        Some(rest) => tag(rest.trim_start(), target),
+        None => tag(text, target),
+    }
+}
+
+/// What was sent for `target`, in order.
+fn sent_for(translator: &FakeTranslator, target: &str) -> Vec<(String, TextFormat)> {
+    translator
+        .calls()
+        .into_iter()
+        .filter(|c| c.1 == target)
+        .map(|c| (c.0, c.2))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_lost_leading_mention_is_held_back_and_the_text_sent_once_more() {
+    let harness = Harness::new();
+    let source = SourceContent {
+        plain: "@alice:example.org kannst du heute Abend das Essen mit @ben:example.org kochen?"
+            .to_owned(),
+        html: None,
+    };
+    let translator =
+        FakeTranslator::new(|text, target, _| Ok(losing_a_leading_placeholder(text, target)));
+    let result = translated(harness.run(&translator, &source).await);
+    assert_eq!(line_targets(&result.lines), ["en", "uk"]);
+    for line in &result.lines {
+        assert_eq!(
+            sent_for(&translator, &line.target),
+            [
+                (
+                    "@@1@@ kannst du heute Abend das Essen mit @@2@@ kochen?".to_owned(),
+                    TextFormat::Text
+                ),
+                (
+                    "kannst du heute Abend das Essen mit @@1@@ kochen?".to_owned(),
+                    TextFormat::Text
+                ),
+            ]
+        );
+        let expected = format!(
+            "@alice:example.org [{}] kannst du heute Abend das Essen mit @ben:example.org kochen?",
+            line.target
+        );
+        assert_eq!(line.plain, expected);
+        assert_eq!(line.html, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_leading_pill_lost_in_html_is_held_back_from_the_plain_text() {
+    let harness = Harness::new();
+    let pill = "<a href=\"https://matrix.to/#/@alice:example.org\">Alice</a>";
+    let source = html_source(&format!(
+        "<p>{pill} kannst du <em>heute Abend</em> das Essen kochen?</p>"
+    ));
+    let translator =
+        FakeTranslator::new(|text, target, _| Ok(losing_a_leading_placeholder(text, target)));
+    let result = translated(harness.run(&translator, &source).await);
+    assert_eq!(line_targets(&result.lines), ["en", "uk"]);
+    for line in &result.lines {
+        assert_eq!(
+            sent_for(&translator, &line.target),
+            [
+                (
+                    "<p>@@1@@ kannst du <em>heute Abend</em> das Essen kochen?</p>".to_owned(),
+                    TextFormat::Html
+                ),
+                (
+                    "kannst du heute Abend das Essen kochen?".to_owned(),
+                    TextFormat::Text
+                ),
+            ]
+        );
+        let translation = format!("[{}] kannst du heute Abend das Essen kochen?", line.target);
+        assert_eq!(line.html, format!("{pill} {translation}"));
+        assert_eq!(line.plain, format!("Alice {translation}"));
+    }
+}
+
+/// Runs `source` against `translator`, which must fail it, and gives the error and the texts sent
+/// for English.
+async fn fails_with(
+    translator: &FakeTranslator,
+    source: &SourceContent,
+) -> (TranslationErrorKind, Vec<(String, TextFormat)>) {
+    let harness = Harness::new();
+    let Err(NotTranslated::Failed(failure)) = harness.run(translator, source).await else {
+        panic!("expected a failed batch");
+    };
+    let failed = failure
+        .failed_targets
+        .iter()
+        .find(|f| f.target == "en")
+        .expect("English failed");
+    (failed.error.kind.clone(), sent_for(translator, "en"))
+}
+
+const MENTION_AND_TEXT: &str = "@alice:example.org kannst du heute Abend das Essen kochen?";
+const MENTION_AND_TEXT_SENT: &str = "@@1@@ kannst du heute Abend das Essen kochen?";
+
+#[tokio::test]
+async fn a_lost_inner_placeholder_with_nothing_to_peel_fails_without_another_request() {
+    let translator =
+        FakeTranslator::new(|text, target, _| Ok(tag(&text.replace("@@1@@", ""), target)));
+    let source = SourceContent {
+        plain: "Hallo @alice:example.org, kannst du heute Abend das Essen kochen?".to_owned(),
+        html: None,
+    };
+    let (kind, sent) = fails_with(&translator, &source).await;
+    assert_eq!(kind, TranslationErrorKind::LostPlaceholder);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_placeholder_lost_from_the_peeled_text_too_is_not_tried_a_third_time() {
+    let translator =
+        FakeTranslator::new(|text, target, _| Ok(tag(&text.replace("@@1@@", ""), target)));
+    let source = SourceContent {
+        plain: "@alice:example.org kannst du heute Abend mit @ben:example.org kochen?".to_owned(),
+        html: None,
+    };
+    let (kind, sent) = fails_with(&translator, &source).await;
+    assert_eq!(kind, TranslationErrorKind::LostPlaceholder);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+}
+
+#[tokio::test]
+async fn only_a_lost_placeholder_is_a_reason_to_peel() {
+    let source = SourceContent {
+        plain: MENTION_AND_TEXT.to_owned(),
+        html: None,
+    };
+    // Each answer loses the placeholder as well: what is found first decides.
+    for (answer, expected) in [
+        (
+            "<|end|> can you cook tonight?",
+            TranslationErrorKind::Rejected,
+        ),
+        (
+            "can you cook can you cook can you cook",
+            TranslationErrorKind::Rejected,
+        ),
+        ("", TranslationErrorKind::Empty),
+    ] {
+        let translator = FakeTranslator::new(move |_, _, _| Ok(answer.to_owned()));
+        let (kind, sent) = fails_with(&translator, &source).await;
+        assert_eq!(kind, expected, "{answer}");
+        assert_eq!(
+            sent,
+            [(MENTION_AND_TEXT_SENT.to_owned(), TextFormat::Text)],
+            "{answer}"
+        );
+    }
+
+    let down = || TranslationErrorKind::HttpStatus(503);
+    let translator = FakeTranslator::new(move |_, _, _| Err(TranslationError::new(down(), "down")));
+    let (kind, sent) = fails_with(&translator, &source).await;
+    assert_eq!(kind, down());
+    assert_eq!(sent.len(), test_policy().max_attempts);
+    assert!(sent.iter().all(|(text, _)| text == MENTION_AND_TEXT_SENT));
+}
+
+#[tokio::test]
+async fn the_answer_to_a_peeled_text_is_checked_without_the_ends() {
+    let source = SourceContent {
+        plain: MENTION_AND_TEXT.to_owned(),
+        html: None,
+    };
+    for (answer, expected) in [
+        (" ", TranslationErrorKind::Empty),
+        ("<|end|>", TranslationErrorKind::Rejected),
+    ] {
+        let translator = FakeTranslator::new(move |text, target, _| {
+            Ok(if text.starts_with("@@1@@") {
+                losing_a_leading_placeholder(text, target)
+            } else {
+                answer.to_owned()
+            })
+        });
+        let (kind, sent) = fails_with(&translator, &source).await;
+        assert_eq!(kind, expected, "{answer}");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+    }
+}
+
+#[test]
 fn length_checks_count_a_placeholder_not_the_long_url() {
     let long_url = format!("https://example.org/{}", "a".repeat(400));
     let source = SourceContent {

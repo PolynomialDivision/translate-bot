@@ -112,6 +112,15 @@ fn placeholder_counts(text: &str) -> BTreeMap<usize, usize> {
     counts
 }
 
+/// Whether each placeholder of `sent` occurs in `translated` exactly as often, and no other.
+fn check_placeholders(translated: &str, sent: &str) -> Result<(), Lost> {
+    if placeholder_counts(translated) == placeholder_counts(sent) {
+        Ok(())
+    } else {
+        Err(Lost)
+    }
+}
+
 /// `text` with each placeholder replaced by `piece(number)` and the text between them by
 /// `between(text)`. `None` when `piece` has nothing for a number.
 fn substitute(
@@ -197,9 +206,7 @@ pub(crate) fn restore(
     format: TextFormat,
     segments: &[Segment],
 ) -> Result<Restored, Lost> {
-    if placeholder_counts(translated) != placeholder_counts(sent) {
-        return Err(Lost);
-    }
+    check_placeholders(translated, sent)?;
     let segment = |number: usize| number.checked_sub(1).and_then(|i| segments.get(i));
     match format {
         TextFormat::Html => {
@@ -236,6 +243,83 @@ pub(crate) fn restore(
             })
         }
     }
+}
+
+/// A text without the placeholders at its ends, for asking the backend again after it lost one:
+/// it loses them almost only there.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Peeled<'a> {
+    /// The placeholders the text starts with, with the whitespace, commas and colons at them.
+    pub(crate) lead: &'a str,
+    /// What is sent: its placeholders are numbered from 1 again, in order of appearance.
+    pub(crate) inner: String,
+    /// The placeholders the text ends with, with the whitespace at them.
+    pub(crate) trail: &'a str,
+    /// `numbers[N - 1]` is the number in the text of the placeholder `@@N@@` in `inner`.
+    numbers: Vec<usize>,
+}
+
+/// Takes the placeholders at the ends off `text`; `None` when there are none, or no letter to
+/// translate between them.
+pub(crate) fn peel(text: &str) -> Option<Peeled<'_>> {
+    let (lead, rest) = text.split_at(lead_len(text));
+    let (inner, trail) = rest.split_at(trail_start(rest));
+    if (lead.is_empty() && trail.is_empty()) || !inner.contains(char::is_alphabetic) {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for (_, _, number) in find_placeholders(inner) {
+        if !numbers.contains(&number) {
+            numbers.push(number);
+        }
+    }
+    let renumbered = |number| Some(placeholder(numbers.iter().position(|n| *n == number)? + 1));
+    let inner = substitute(inner, renumbered, str::to_owned)?;
+    Some(Peeled {
+        lead,
+        inner,
+        trail,
+        numbers,
+    })
+}
+
+impl Peeled<'_> {
+    /// The translation of the whole text from that of `inner`: the original numbers and both ends
+    /// back in place.
+    pub(crate) fn put_back(&self, translated: &str) -> Result<String, Lost> {
+        check_placeholders(translated, &self.inner)?;
+        let original =
+            |number: usize| Some(placeholder(*self.numbers.get(number.checked_sub(1)?)?));
+        let inner = substitute(translated.trim(), original, str::to_owned).ok_or(Lost)?;
+        Ok(format!("{}{inner}{}", self.lead, self.trail))
+    }
+}
+
+/// Length of the placeholders at the start of `text`, each with a comma or colon after it, and of
+/// the whitespace around them.
+fn lead_len(text: &str) -> usize {
+    let mut rest = text;
+    while let Some((len, _)) = placeholder_at(rest.trim_start()) {
+        rest = &rest.trim_start()[len..];
+        rest = rest.trim_start().strip_prefix([',', ':']).unwrap_or(rest);
+    }
+    if rest.len() == text.len() {
+        return 0;
+    }
+    text.len() - rest.trim_start().len()
+}
+
+/// Where the placeholders at the end of `text` start, with the whitespace around them; its length
+/// when there are none.
+fn trail_start(text: &str) -> usize {
+    let mut start = text.len();
+    for (offset, len, _) in find_placeholders(text).into_iter().rev() {
+        if !text[offset + len..start].trim().is_empty() {
+            break;
+        }
+        start = text[..offset].trim_end().len();
+    }
+    start
 }
 
 enum Piece<'a> {

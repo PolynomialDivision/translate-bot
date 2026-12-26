@@ -82,7 +82,8 @@ pub(crate) fn has_repeated_ngram_loop(text: &str, ngram_len: usize, min_repeats:
 
 /// Translates the protected source into `target`: as HTML when the source has formatting, then,
 /// after a failure that is not transient (rejected, empty, a lost placeholder, 4xx), once more as
-/// plain text without formatting.
+/// plain text without formatting. After a lost placeholder the plain text goes without the
+/// placeholders at its ends ([`peel`]) if it has any there; at most one attempt is made that way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn translate_target<T: Translator + ?Sized>(
     translator: &T,
@@ -94,6 +95,7 @@ pub(crate) async fn translate_target<T: Translator + ?Sized>(
     attempts_by_target: Arc<Mutex<HashMap<String, usize>>>,
     stats: &Stats,
 ) -> Result<TranslatedLine, TargetTranslationFailure> {
+    let mut peeled = None;
     if let Some(html) = &protected.html {
         let html_result = retry_translation_operation(
             target,
@@ -111,28 +113,74 @@ pub(crate) async fn translate_target<T: Translator + ?Sized>(
         match html_result {
             Ok(line) => return Ok(line),
             Err(failure) if failure.error.is_transient() => return Err(failure),
-            Err(failure) => warn!(
-                "HTML translation target={} failed after {} attempts class={} detail={}: falling back to text",
-                failure.target,
-                failure.attempts,
-                failure.error.class(),
-                failure.error.detail
-            ),
+            Err(failure) => {
+                peeled = peel_after(&failure, &protected.plain);
+                warn!(
+                    "HTML translation target={} failed after {} attempts class={} detail={}: falling back to text{}",
+                    failure.target,
+                    failure.attempts,
+                    failure.error.class(),
+                    failure.error.detail,
+                    if peeled.is_some() {
+                        " without the placeholders at its ends"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
     }
-    retry_translation_operation(target, policy, attempts_by_target, stats, || async {
-        let translated = translator
-            .translate(&protected.plain, source, target, TextFormat::Text)
-            .await?;
-        build_line(
+    loop {
+        let text_result = retry_translation_operation(
             target,
-            &protected.plain,
-            &translated,
-            TextFormat::Text,
-            segments,
+            policy,
+            attempts_by_target.clone(),
+            stats,
+            || async {
+                let sent = peeled.as_ref().map_or(&protected.plain, |p| &p.inner);
+                let mut translated = translator
+                    .translate(sent, source, target, TextFormat::Text)
+                    .await?;
+                if let Some(peeled) = &peeled {
+                    // On its own: with the ends back in place an empty answer is not empty.
+                    check_answer(sent, translated.trim())?;
+                    translated = peeled.put_back(&translated)?;
+                }
+                build_line(
+                    target,
+                    &protected.plain,
+                    &translated,
+                    TextFormat::Text,
+                    segments,
+                )
+            },
         )
-    })
-    .await
+        .await;
+        let failure = match text_result {
+            Err(failure) if peeled.is_none() => failure,
+            result => return result,
+        };
+        peeled = peel_after(&failure, &protected.plain);
+        if peeled.is_none() {
+            return Err(failure);
+        }
+        warn!(
+            "Text translation target={} failed after {} attempts class={} detail={}: trying without the placeholders at its ends",
+            failure.target,
+            failure.attempts,
+            failure.error.class(),
+            failure.error.detail
+        );
+    }
+}
+
+/// `text` peeled, when the backend lost a placeholder: no other failure is a reason to.
+fn peel_after<'a>(failure: &TargetTranslationFailure, text: &'a str) -> Option<Peeled<'a>> {
+    if failure.error.kind == TranslationErrorKind::LostPlaceholder {
+        peel(text)
+    } else {
+        None
+    }
 }
 
 /// Decide whether a detected message should be translated and, if so, into
